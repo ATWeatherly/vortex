@@ -573,9 +573,16 @@ import VX_fpu_pkg::*;
                     `ifdef VX_CSR_MPM_TCU_WG_LOCKSTEP
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_LOCKSTEP,    dcr_data_w, pipeline_perf.tcu.wg_lockstep_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_TBUF,        dcr_data_w, pipeline_perf.tcu.wg_tbuf_stalls);
+                    `ifdef VX_CFG_TCU_SEQ_ONLY
+                        // WG_CREDIT / WG_COMMIT / WG_STARVE slots (no WGMMA): exact sequencer queue-wait split
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_QWAIT,      dcr_data_w, pipeline_perf.tcu_seq.qwait);
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_WAIT_X_EXP, dcr_data_w, pipeline_perf.tcu_seq.wait_x_exp);
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_WAIT_W_EXP, dcr_data_w, pipeline_perf.tcu_seq.wait_w_exp);
+                    `else
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_CREDIT,      dcr_data_w, pipeline_perf.tcu.wg_credit_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_COMMIT,      dcr_data_w, pipeline_perf.tcu.wg_commit_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_STARVE,      dcr_data_w, pipeline_perf.tcu.wg_starve);
+                    `endif
                     `ifdef VX_CFG_TCU_SEQ_ONLY
                         `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_FRONT_BLK,  dcr_data_w, pipeline_perf.tcu_seq.front_blk);   // WG_IDLE slot (no WGMMA)
                     `else

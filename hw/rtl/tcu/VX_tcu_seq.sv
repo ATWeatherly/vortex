@@ -2172,6 +2172,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     localparam PB = `CLOG2(NB + 1);
     reg [PB-1:0] pi_mac, pi_exec, pi_wx, pi_ww, pi_wa, pi_lw, pi_early, pi_st, pi_xld, pi_tw, pi_gemm, pi_ldw, pi_stc;
     reg          pi_ldx, pi_ldws, pi_fb;
+    reg [PB-1:0] pi_qw, pi_wxe, pi_wwe;
     tcu_seq_perf_t sp;
     always_ff @(posedge clk) begin
         pi_mac   <= PB'($countones(perf_blk_busy));
@@ -2190,6 +2191,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         pi_ldx   <= ldx_done_ev;
         pi_ldws  <= lws_done_ev;
         pi_fb    <= fvalid && ~f_can;
+        pi_qw    <= PB'($countones(acb_qwait));
+        pi_wxe   <= PB'($countones(perf_blk_wx & ~acb_exec));
+        pi_wwe   <= PB'($countones(perf_blk_ww & ~acb_exec));
         if (reset) begin
             sp <= '0;
         end else begin
@@ -2209,6 +2213,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             sp.n_ldws    <= sp.n_ldws    + PERF_CTR_BITS'(pi_ldws);
             sp.n_st      <= sp.n_st      + PERF_CTR_BITS'(pi_stc);
             sp.front_blk <= sp.front_blk + PERF_CTR_BITS'(pi_fb);
+            sp.qwait     <= sp.qwait     + PERF_CTR_BITS'(pi_qw);
+            sp.wait_x_exp <= sp.wait_x_exp + PERF_CTR_BITS'(pi_wxe);
+            sp.wait_w_exp <= sp.wait_w_exp + PERF_CTR_BITS'(pi_wwe);
         end
     end
     assign seq_perf = sp;

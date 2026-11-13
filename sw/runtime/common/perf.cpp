@@ -857,6 +857,13 @@ extern "C" vx_result_t vx_device_dump_perf(vx_device_h hdevice, FILE *stream) {
           uint64_t fb = 0;
           CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_FRONT_BLK, core_id, &fb), { return err; });
           perf_print_core(stream, core_id, "tcu_seq_front: front_blk=%" PRIu64, fb);
+    #ifdef VX_CSR_MPM_TCU_SEQ_QWAIT
+          uint64_t qw = 0, wxe = 0, wwe = 0;   // exact disjoint qwait + exposed (non-overlapped) X / W waits, block-cycles
+          CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_QWAIT,      core_id, &qw),  { return err; });
+          CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_WAIT_X_EXP, core_id, &wxe), { return err; });
+          CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_WAIT_W_EXP, core_id, &wwe), { return err; });
+          perf_print_core(stream, core_id, "tcu_seq_qwait: qwait=%" PRIu64 ", wait_x_exp=%" PRIu64 ", wait_w_exp=%" PRIu64, qw, wxe, wwe);
+    #endif
         }
   #endif
       }
