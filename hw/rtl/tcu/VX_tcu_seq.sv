@@ -267,6 +267,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         logic [3:0]            tile;
         logic [GEN_W-1:0]      cap;
         logic                  fp;        // tacc.st fp32 dequant to global (VX_CFG_TCU_SEQ_STF)
+        logic                  nc;        // fp store bypasses the L1 data cache (ctl bit 10)
         logic [31:0]           wsp;       // &ws[n0]: 64 per-weight-row fp32 scales
         logic [31:0]           xsp;       // &xs[m0]: 8 per-batch-column fp32 scales
         logic [6:0]            nlim;      // valid weight rows 1..64
@@ -371,8 +372,20 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire        sc_ntfy  = f_rs2[8];
 `ifdef VX_CFG_TCU_SEQ_STF
     wire        sc_fp    = f_rs2[9];
+    // ctl bit 10 (with bit 9): the fp32 row stores are uncached posted writes (dcache NC bypass, attr is_addr_io)
+    // instead of L1 write-allocate stores. Contract: nothing reads C through the L1 between the tacc.st and the
+    // next cache flush (the runtime flushes + invalidates the caches at every kernel / stage end), and C lines are
+    // not shared with data written through the L1 in the same kernel. -DVX_CFG_TCU_SEQ_STF_NC forces it on.
+`ifdef VX_CFG_TCU_SEQ_STF_NC
+    wire        sc_nc    = 1'b1;
+    `UNUSED_VAR (f_rs2[10])
+`else
+    wire        sc_nc    = f_rs2[10];
+`endif
 `else
     wire        sc_fp    = 1'b0;
+    wire        sc_nc    = 1'b0;
+    `UNUSED_VAR (sc_nc)
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[9],
         ("%t: *** %s tacc.st fp32 dequant needs VX_CFG_TCU_SEQ_STF", $time, INSTANCE_ID))
 `endif
@@ -557,6 +570,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         f_st.tile   = f_rs2[3:0];
         f_st.cap    = a_gm_iss[f_st_blk][f_rs2[3:0]];
         f_st.fp     = sc_fp;
+        f_st.nc     = sc_nc;
     `ifdef VX_CFG_TCU_SEQ_STF
         f_st.wsp    = cfg_r[f_wid][CFG_WSCALE];
         f_st.xsp    = cfg_r[f_wid][CFG_XSCALE];
@@ -1964,6 +1978,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 dqr_req.addr[l]   = LSU_ADDR_WIDTH'((ra >> 2) + 32'(l));
                 dqr_req.byteen[l] = {LSU_WORD_SIZE{1'b1}};
                 dqr_req.data[l]   = dq_sf_d[dq_sf_rp][l*32 +: 32];
+                begin
+                    automatic mem_bus_attr_t na = '0;
+                    na.is_addr_io = dq_cmd.nc;         // uncached posted store (dcache NC bypass)
+                    dqr_req.attr[l] = na;
+                end
             end
             dqr_req.tag = LSU_CLIENT_TAG_WIDTH'(t);
         end
@@ -2036,6 +2055,32 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             end
         end
     end
+`ifndef SYNTHESIS
+    // dequant-unit cycle accounting (simulation): printed every 256 finished tiles (cumulative)
+    reg [63:0] dqp_run, dqp_iss, dqp_nobeat, dqp_sfdfull, dqp_stq, dqp_stport, dqp_idle_rdy, dqp_sclw, dqp_tiles, dqp_sclport;
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            dqp_run <= 0; dqp_iss <= 0; dqp_nobeat <= 0; dqp_sfdfull <= 0; dqp_stq <= 0; dqp_stport <= 0;
+            dqp_idle_rdy <= 0; dqp_sclw <= 0; dqp_tiles <= 0; dqp_sclport <= 0;
+        end else begin
+            dqp_run     <= dqp_run + 64'(dq_run);
+            dqp_iss     <= dqp_iss + 64'(dq_can_issue);
+            dqp_nobeat  <= dqp_nobeat + 64'(dq_run && (dq_bf_cnt == 2'd0));
+            dqp_sfdfull <= dqp_sfdfull + 64'(dq_run && (dq_bf_cnt != 2'd0) && ~dq_can_issue);
+            dqp_stq     <= dqp_stq + 64'(dq_st_req);
+            dqp_stport  <= dqp_stport + 64'(dq_st_req && ~dq_sel_scl && ~dqr_fire);
+            dqp_sclport <= dqp_sclport + 64'(dq_scl_req && ~dqr_fire);
+            dqp_idle_rdy<= dqp_idle_rdy + 64'(~dq_run && (|dqs_want));
+            dqp_sclw    <= dqp_sclw + 64'(~dq_run && cx_v[cx_old] && ~cx_rdy[cx_old]);
+            if (dq_fin) begin
+                dqp_tiles <= dqp_tiles + 1;
+                if (dqp_tiles[7:0] == 8'd255)
+                    $display("%s: DQPERF tiles=%0d run=%0d issue=%0d nobeat=%0d sfdfull=%0d st_req=%0d st_port_stall=%0d scl_port_stall=%0d idle_want=%0d idle_sclwait=%0d",
+                        INSTANCE_ID, dqp_tiles + 1, dqp_run, dqp_iss, dqp_nobeat, dqp_sfdfull, dqp_stq, dqp_stport, dqp_sclport, dqp_idle_rdy, dqp_sclw);
+            end
+        end
+    end
+`endif
     for (genvar b = 0; b < NB; ++b) begin : g_dqs_done
         assign dqs_done[b] = dq_fin && (cx_b[dq_rc] == BK_W'(b));
     end

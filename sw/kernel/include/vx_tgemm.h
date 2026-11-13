@@ -65,6 +65,13 @@ static inline uint32_t vx_tacc_ctl_fp(uint32_t acc_tile, uint32_t n_mode) {
   return vx_tacc_ctl(acc_tile, n_mode, 0) | (1u << 9);
 }
 
+// tacc.st ctl bit 10 (with bit 9): the fp32 row stores bypass the L1 data cache (uncached posted writes, no
+// write-allocate line fills). Contract: C is not read through the L1 before the next cache flush (kernel / stage
+// end) and its cache lines are not shared with data the same kernel writes through the L1. SimX ignores the bit.
+static inline uint32_t vx_tacc_ctl_fp_nc(uint32_t acc_tile, uint32_t n_mode) {
+  return vx_tacc_ctl_fp(acc_tile, n_mode) | (1u << 10);
+}
+
 static inline void vx_tcfg(uint32_t field, uint32_t value) {
   __asm__ volatile (".insn r %0, 5, 5, x0, %1, %2" :: "i"(RISCV_CUSTOM0), "r"(field), "r"(value) : "memory");
 }
