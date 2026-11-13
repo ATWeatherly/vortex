@@ -2171,7 +2171,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // Per-cycle increments are registered first, then accumulated (no long add chains behind the event logic).
     localparam PB = `CLOG2(NB + 1);
     reg [PB-1:0] pi_mac, pi_exec, pi_wx, pi_ww, pi_wa, pi_lw, pi_early, pi_st, pi_xld, pi_tw, pi_gemm, pi_ldw, pi_stc;
-    reg          pi_ldx, pi_ldws;
+    reg          pi_ldx, pi_ldws, pi_fb;
     tcu_seq_perf_t sp;
     always_ff @(posedge clk) begin
         pi_mac   <= PB'($countones(perf_blk_busy));
@@ -2189,6 +2189,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         pi_stc   <= PB'($countones(st_done_ev));
         pi_ldx   <= ldx_done_ev;
         pi_ldws  <= lws_done_ev;
+        pi_fb    <= fvalid && ~f_can;
         if (reset) begin
             sp <= '0;
         end else begin
@@ -2207,6 +2208,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             sp.n_ldw     <= sp.n_ldw     + PERF_CTR_BITS'(pi_ldw);
             sp.n_ldws    <= sp.n_ldws    + PERF_CTR_BITS'(pi_ldws);
             sp.n_st      <= sp.n_st      + PERF_CTR_BITS'(pi_stc);
+            sp.front_blk <= sp.front_blk + PERF_CTR_BITS'(pi_fb);
         end
     end
     assign seq_perf = sp;

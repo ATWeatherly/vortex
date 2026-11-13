@@ -852,6 +852,13 @@ extern "C" vx_result_t vx_device_dump_perf(vx_device_h hdevice, FILE *stream) {
         perf_print_core(stream, core_id,
           "tcu_seq_cmds: tgemm=%" PRIu64 ", ldx=%" PRIu64 ", ldw=%" PRIu64 ", ldws=%" PRIu64 ", tacc_st=%" PRIu64,
           v[10], v[11], v[12], v[13], v[14]);
+  #if defined(VX_CFG_TCU_SEQ_ONLY) && defined(VX_CSR_MPM_TCU_SEQ_FRONT_BLK)
+        {   // core cycles a sequencer command is presented but its engine queue is full (front head-of-line block)
+          uint64_t fb = 0;
+          CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_FRONT_BLK, core_id, &fb), { return err; });
+          perf_print_core(stream, core_id, "tcu_seq_front: front_blk=%" PRIu64, fb);
+        }
+  #endif
       }
 #endif
       tot_tbuf_stalls  += tbuf_stalls;

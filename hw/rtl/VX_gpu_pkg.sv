@@ -1304,6 +1304,7 @@ package VX_gpu_pkg;
         logic [PERF_CTR_BITS-1:0] n_ldw;
         logic [PERF_CTR_BITS-1:0] n_ldws;
         logic [PERF_CTR_BITS-1:0] n_st;
+        logic [PERF_CTR_BITS-1:0] front_blk;   // cycles a command is presented but its engine queue is full (HOL)
     } tcu_seq_perf_t;
 `endif
 `endif

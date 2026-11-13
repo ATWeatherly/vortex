@@ -576,7 +576,11 @@ import VX_fpu_pkg::*;
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_CREDIT,      dcr_data_w, pipeline_perf.tcu.wg_credit_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_COMMIT,      dcr_data_w, pipeline_perf.tcu.wg_commit_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_STARVE,      dcr_data_w, pipeline_perf.tcu.wg_starve);
+                    `ifdef VX_CFG_TCU_SEQ_ONLY
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_FRONT_BLK,  dcr_data_w, pipeline_perf.tcu_seq.front_blk);   // WG_IDLE slot (no WGMMA)
+                    `else
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_IDLE,        dcr_data_w, pipeline_perf.tcu.wg_idle);
+                    `endif
                     `endif
                     `ifdef VX_CFG_TCU_SEQ_ENABLE
                         `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_MAC,       dcr_data_w, pipeline_perf.tcu_seq.mac);
