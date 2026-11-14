@@ -146,6 +146,14 @@ ifdef IMPL_STRATEGY
 VPP_FLAGS += --xp "vivado_prop:run.impl_1.STRATEGY=$(IMPL_STRATEGY)"
 endif
 
+# Incremental implementation. Unset by default. Name a routed checkpoint
+# (level0_wrapper_routed.dcp) of an earlier build of the same platform: Vivado
+# reuses its placement and routing for every unchanged cell and only places the
+# delta, so a small RTL change keeps a known-routable placement.
+ifdef IMPL_INCR_DCP
+VPP_FLAGS += --xp "vivado_prop:run.impl_1.INCREMENTAL_CHECKPOINT=$(IMPL_INCR_DCP)"
+endif
+
 # load platform settings
 include $(SRC_DIR)/platforms.mk
 
