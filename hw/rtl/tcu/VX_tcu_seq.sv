@@ -461,12 +461,30 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     end
 
     // pending counts
+    // The accept-side increment is applied one cycle late (default; opt-out -DVX_CFG_TCU_SEQ_PEND_NODELAY): the
+    // front accept cone (lane-dispatch valid -> slice pick -> decode -> f_can -> f_fire) then ends at a one-hot
+    // register instead of running on through the 16-bit pending adders (u50p7s routed critical path, 18 levels).
+    // Exact: pending is only read for a warp parked in twait / tfence (wrel), and a warp's twait is accepted at the
+    // earliest one cycle after its last async command, so its wait_v is visible no earlier than the delayed
+    // increment (accept at t: increment visible at t+2; twait accept >= t+1: wait_v visible >= t+2).
+`ifdef VX_CFG_TCU_SEQ_PEND_NODELAY
+    wire [NW-1:0] pend_inc_w;
+    for (genvar w = 0; w < NW; ++w) begin : g_pend_inc
+        assign pend_inc_w[w] = f_fire && f_async && (f_wid == NW_WIDTH'(w));
+    end
+`else
+    reg  [NW-1:0] pend_inc_w;
+    always_ff @(posedge clk) begin
+        if (reset) pend_inc_w <= '0;
+        else for (integer w = 0; w < NW; ++w) pend_inc_w[w] <= f_fire && f_async && (f_wid == NW_WIDTH'(w));
+    end
+`endif
     always_ff @(posedge clk) begin
         if (reset) begin
             for (integer w = 0; w < NW; ++w) pending[w] <= '0;
         end else begin
             for (integer w = 0; w < NW; ++w) begin
-                automatic logic [15:0] inc = 16'(f_fire && f_async && (f_wid == NW_WIDTH'(w)));
+                automatic logic [15:0] inc = 16'(pend_inc_w[w]);
                 automatic logic [15:0] dec = 16'(ldx_done_ev && (ldx_done_wid == NW_WIDTH'(w)))
                                            + 16'(lws_done_ev && (lws_done_head.wid == NW_WIDTH'(w)));
                 for (integer b = 0; b < NB; ++b) begin
