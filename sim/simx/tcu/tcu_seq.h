@@ -51,6 +51,11 @@ public:
   static constexpr bool     kLBatch    = false;
 #endif
   static constexpr uint32_t kStreamValsPerCycle = 4;   // LBATCH stream store: results per cycle (L7)
+  // output stream (ctl bit 11; RTL VX_CFG_TCU_SEQ_OSTREAM): the core's one dequant unit (4 values/cycle) feeds a
+  // burst writer on one AXI write port: <= kOwrMaxOut bursts in flight, write response kOwrLat cycles after the last
+  // beat, one 64 B beat per cycle; a tacc.st completes at its last write response
+  static constexpr uint32_t kOwrMaxOut = 16;
+  static constexpr uint32_t kOwrLat    = 100;
   static constexpr uint32_t kXRows     = 8;
 #if defined(VX_CFG_TCU_SEQ_LBATCH) && !defined(VX_CFG_TCU_SEQ_KX_MAX)
 #define VX_CFG_TCU_SEQ_KX_MAX 12288
@@ -99,7 +104,7 @@ public:
     pending_.fill(0);
     fence_due_.fill(0);
     events_.clear();
-    blk_free_.fill(0); ldw_free_.fill(0); acc_st_free_.fill(0);
+    blk_free_.fill(0); ldw_free_.fill(0); acc_st_free_.fill(0); os_dq_free_ = 0; owr_free_ = 0;
     ldx_free_ = 0;
     w_ready_.assign(kBlocks, std::vector<uint64_t>(kWSlots, 0));
     w_read_end_.assign(kBlocks, std::vector<uint64_t>(kWSlots, 0));
@@ -396,7 +401,11 @@ private:
     // value m of row n comes from tile (t + m/8) & 15, row m % 8
     // ostream (ctl bit 11, seq-only's output stream) is needed for S > 1; acc tile bit 4 = ctl[12]
     const uint32_t S = kLBatch ? ((ctl >> 28) & 0xfu) + 1 : 1u, tb4 = kLBatch ? ((ctl >> 12) & 1u) << 4 : 0u;
+#ifdef VX_CFG_TCU_SEQ_OSTREAM
+    const bool ostr = ((ctl >> 11) & 1u) != 0;             // output stream (S = 1 also without LBATCH)
+#else
     const bool ostr = kLBatch && ((ctl >> 11) & 1u);
+#endif
     const uint32_t nlim = c[LIMITS] & 0x7fu, stride = c[ACC_STRIDE];
     const uint32_t mlim = kLBatch ? (c[LIMITS] >> 8) & 0xffu : (c[LIMITS] >> 8) & 0xfu;
     if (mode != 0 || mem_.is_lmem(dst) || (dst & 3u) || (stride & 3u) || stride == 0 || nlim == 0 || nlim > 64
@@ -424,11 +433,26 @@ private:
     // cycle-identical); an S > 1 stream store = kStreamValsPerCycle
     const bool strm = ostr;
     const uint64_t vals = strm ? (uint64_t)nlim * mlim : 64 * 8, rate = strm ? kStreamValsPerCycle : 2;
-    uint64_t dur = kGlobalLat + vals / rate;
     uint64_t start = std::max(now + 1, acc_st_free_.at(b));
     for (uint32_t sl = 0; sl < S; ++sl) start = std::max(start, acc_ready_.at(b).at(tb4 | ((t + sl) & 15u)));
-    acc_st_free_.at(b) = start + vals / rate;
-    push(start + dur, wid, b);
+    if (strm) {
+      // scale fetch (overlapped with the previous run in the RTL's second context), then the shared unit drains
+      // vals / 4 cycles; one burst per weight row (<= 1 KB; a 4 KB page split ignored), beats = row bytes / 64
+      start = std::max(start, os_dq_free_);
+      const uint64_t drain = vals / rate;
+      os_dq_free_ = start + drain;
+      acc_st_free_.at(b) = start + drain;
+      const uint64_t row_beats = std::max<uint64_t>(1, ((uint64_t)mlim * 4 + 63) / 64);
+      const uint64_t nb = (uint64_t)nlim * ((row_beats + 15) / 16), beats = (uint64_t)nlim * row_beats;
+      const uint64_t port = std::max<uint64_t>(beats, nb * kOwrLat / kOwrMaxOut);
+      const uint64_t issue_end = std::max(start + drain, std::max(owr_free_, start) + port);
+      owr_free_ = issue_end;
+      push(issue_end + kOwrLat, wid, b);
+    } else {
+      uint64_t dur = kGlobalLat + vals / rate;
+      acc_st_free_.at(b) = start + vals / rate;
+      push(start + dur, wid, b);
+    }
     ++perf_.acc_st;
     return true;
   }
@@ -448,6 +472,7 @@ private:
   std::deque<Event> events_;
   std::array<uint64_t, kBlocks> blk_free_, ldw_free_, acc_st_free_;
   uint64_t ldx_free_ = 0;
+  uint64_t os_dq_free_ = 0, owr_free_ = 0;   // output stream: the core's dequant unit / write port
   std::vector<std::vector<uint64_t>> w_ready_, w_read_end_, acc_ready_;
   std::array<uint64_t, kXSlots> x_ready_, x_read_end_;
   PerfStats perf_;
