@@ -6,6 +6,7 @@
 // http://www.apache.org/licenses/LICENSE-2.0
 
 #include "vortex2_internal.h"
+#include "rt_timing.h"   // VX_RT_TIMING=1 (S0.3)
 
 #include <VX_types.h>
 
@@ -94,7 +95,9 @@ void Queue::worker_loop() {
             std::lock_guard<std::mutex> g(cmd_mu_);
             if (r == VX_SUCCESS && async_error_ != VX_SUCCESS) r = async_error_;
         }
+        if (::vortex::rtt::on()) RTT_ADD("q.handoff(queued->worker)", submit_ns - cmd.queued_ns);
         if (r == VX_SUCCESS && cmd.work) {
+            RTT_SCOPE("q.work(all commands)");
             r = cmd.work(&start_ns, &end_ns);
         }
         if (r != VX_SUCCESS) {
@@ -414,6 +417,8 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
         uint64_t args_addr   = 0;
         bool     args_pooled = false;
         bool     args_staged = !args_blob.empty();
+        RTT_SCOPE("launch.total(plain)");
+        const uint64_t rtt_a0 = ::vortex::rtt::on() ? ::vortex::rtt::now() : 0;
         if (args_staged) {
             auto r = device_->args_slot_acquire(args_blob.size(),
                                                 &args_addr, &args_pooled);
@@ -431,6 +436,8 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
             }
         }
 
+        if (::vortex::rtt::on()) RTT_ADD("launch.args_stage", ::vortex::rtt::now() - rtt_a0);
+        const uint64_t rtt_d0 = ::vortex::rtt::on() ? ::vortex::rtt::now() : 0;
         vx_result_t r;
         {
             std::lock_guard<std::mutex> g(enqueue_mu_);
@@ -477,12 +484,13 @@ vx_result_t Queue::enqueue_launch(const vx_launch_info_t* info,
             }
             #undef WR
 
+            if (::vortex::rtt::on()) RTT_ADD("launch.kmu_dcr_writes", ::vortex::rtt::now() - rtt_d0);
             *s = now_ns();
             // cp_submit_launch posts CMD_LAUNCH and polls Q_SEQNUM until
             // the engine retires (the engine retires only after Vortex
             // signals done, so Q_SEQNUM advance means the kernel
             // finished).
-            r = device_->cp_submit_launch();
+            { RTT_SCOPE("launch.submit(launch+flush+drain)"); r = device_->cp_submit_launch(); }
             *e = now_ns();
         }
 
@@ -727,7 +735,9 @@ vx_result_t Queue::enqueue_commands(const vx_command_t* commands,
         // Step 1 — stage each launch's args + QMD into device scratch.
         std::vector<CmdStaged> staged(recs.size());
         const uint32_t tpw = (uint32_t)num_threads; (void)num_warps;
-        vx_result_t r = cmd_stage_qmds(device_, recs, staged, tpw);
+        vx_result_t r;
+        { RTT_SCOPE("cmds.stage_args_qmd"); r = cmd_stage_qmds(device_, recs, staged, tpw); }
+        RTT_SCOPE("cmds.batch(append+doorbell+poll+drain)");
 
         // Step 2 — emit the whole sequence as one ring batch: each launch is a
         // single CMD_LAUNCH_QMD (the CP replays the staged descriptor); FF/state

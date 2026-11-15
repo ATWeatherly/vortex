@@ -6,6 +6,7 @@
 // http://www.apache.org/licenses/LICENSE-2.0
 
 #include "vortex2_internal.h"
+#include "rt_timing.h"  // VX_RT_TIMING=1 host-side runtime timing (S0.3)
 #include "dispatcher.h"  // dispatcher_get_callbacks — load the backend selected by $VORTEX_DRIVER
 #include <VX_types.h>  // VX_MEM_IO_COUT_* (console buffer layout)
 #include "common.h"    // ALLOC_BASE_ADDR / GLOBAL_MEM_SIZE / *_SIZE constants
@@ -180,6 +181,7 @@ Device::~Device() {
 
 vx_result_t Device::args_slot_acquire(uint64_t size, uint64_t* out_addr,
                                       bool* out_pooled) {
+    RTT_SCOPE("args.slot_acquire");
     if (!out_addr || !out_pooled) return VX_ERR_INVALID_VALUE;
     if (size > ARGS_SLOT_SIZE) {
         // Oversized args block — one-off allocation, not pooled.
@@ -561,24 +563,35 @@ vx_result_t Device::cp_batch_end() {
     // while still holding cp_mu_ from cp_batch_begin. Release fence first so
     // the CP cannot read a stale ring entry (see cp_submit_cl_).
     std::atomic_thread_fence(std::memory_order_release);
-    auto r = p->cp_reg_write(CP_Q_TAIL_LO, uint32_t(cp_tail_ & 0xFFFFFFFFu));
-    if (r == VX_SUCCESS)
-        r = p->cp_reg_write(CP_Q_TAIL_HI, uint32_t(cp_tail_ >> 32));
+    vx_result_t r;
+    {
+        RTT_SCOPE("batch.doorbell");
+        r = p->cp_reg_write(CP_Q_TAIL_LO, uint32_t(cp_tail_ & 0xFFFFFFFFu));
+        if (r == VX_SUCCESS)
+            r = p->cp_reg_write(CP_Q_TAIL_HI, uint32_t(cp_tail_ >> 32));
+    }
     cp_mu_.unlock();                     // release the batch lock before polling
     if (r != VX_SUCCESS) return r;
 
     // Poll Q_SEQNUM once for the last command in the batch.
-    r = cp_poll_seqnum_(target);
+    {
+        RTT_SCOPE("batch.poll");
+        r = cp_poll_seqnum_(target);
+    }
     if (r != VX_SUCCESS) return r;
     // Report a page fault raised by any launch in the batch before treating
     // its results as valid (deferred from each in-batch cp_submit_launch).
-    r = check_mmu_fault();
+    {
+        RTT_SCOPE("batch.mmu_check");
+        r = check_mmu_fault();
+    }
     if (r != VX_SUCCESS) {
         return r;
     }
     // The batch's trailing CMD_CACHE_FLUSH(es) have retired, so every kernel's
     // writes are coherent: drain the console rings once for the whole batch
     // (deferred from each in-batch cp_submit_launch).
+    RTT_SCOPE("batch.drain_cout");
     return drain_cout();
 }
 
@@ -589,11 +602,16 @@ vx_result_t Device::cp_submit_cl_(const void* cl) {
     // the single doorbell + poll happen in cp_batch_end. Only the thread that
     // owns the batch may take this path; anyone else must block on cp_mu_.
     if (tls_batch_owner == this) {
+        RTT_SCOPE("batch.append");
         auto r = cp_ring_append_(cl);
         if (r == VX_SUCCESS) cp_batch_target_ = cp_expected_seqnum_;
         return r;
     }
 
+    // S0.3 timing: per opcode, (ring append + TAIL doorbell) and (Q_SEQNUM poll to retire)
+    const bool rtt_on = ::vortex::rtt::on();
+    const uint8_t rtt_op = static_cast<const uint8_t*>(cl)[0];
+    const uint64_t rtt_t0 = rtt_on ? ::vortex::rtt::now() : 0;
     uint64_t target;
     {
         // Hold cp_mu_ only through ring write + TAIL doorbell; release before
@@ -627,7 +645,19 @@ vx_result_t Device::cp_submit_cl_(const void* cl) {
     // command being waited on; mid-launch draining is not possible on a
     // single-queue CP. A kernel that overruns its COUT ring within one launch
     // back-pressures until the launch ends.
-    return cp_poll_seqnum_(target);
+    if (!rtt_on) return cp_poll_seqnum_(target);
+    static int rtt_db[256], rtt_pl[256]; static std::once_flag rtt_once;
+    std::call_once(rtt_once, [] { for (int i = 0; i < 256; ++i) rtt_db[i] = rtt_pl[i] = -1; });
+    if (rtt_db[rtt_op] < 0) {
+        const std::string n = std::string("cl.") + cp_opcode_name(rtt_op);
+        rtt_pl[rtt_op] = ::vortex::rtt::reg((n + ".poll").c_str());
+        rtt_db[rtt_op] = ::vortex::rtt::reg((n + ".doorbell").c_str());
+    }
+    const uint64_t rtt_t1 = ::vortex::rtt::now();
+    ::vortex::rtt::add(rtt_db[rtt_op], rtt_t1 - rtt_t0);
+    auto rtt_r = cp_poll_seqnum_(target);
+    ::vortex::rtt::add(rtt_pl[rtt_op], ::vortex::rtt::now() - rtt_t1);
+    return rtt_r;
 }
 
 // Shared by both submit paths. See the declaration in vortex2_internal.h for
@@ -983,24 +1013,26 @@ vx_result_t Device::cp_submit_mem_write(uint64_t dev_dst, const void* host_src,
     // (an acceleration structure runs to GBs). Each chunk is a plain memcpy
     // through the host pointer, then a CP DMA to device memory. `physical`
     // (set for page-table writes) tells the CP DMA to skip VM translation.
+    RTT_SCOPE("memw.total");
     HostMem staging;
-    auto r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging);
+    vx_result_t r;
+    { RTT_SCOPE("memw.host_alloc"); r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging); }
     if (r != VX_SUCCESS) return r;
     auto src = static_cast<const uint8_t*>(host_src);
     for (uint64_t off = 0; off < size && r == VX_SUCCESS; off += CP_STAGING_CHUNK) {
         const uint64_t n = std::min(size - off, CP_STAGING_CHUNK);
-        std::memcpy(staging.host_ptr, src + off, n);
+        { RTT_SCOPE("memw.memcpy"); std::memcpy(staging.host_ptr, src + off, n); }
         // Make the fill visible to the CP before the command that reads it can
         // be fetched. On shadowing backends this is the ONLY push of this
         // region: the backend's doorbell publish deliberately does not touch
         // generic regions (a blanket publish can push a half-filled or stale
         // shadow over device bytes another agent owns).
-        r = platform()->host_mem_push(staging.cp_addr);
+        { RTT_SCOPE("memw.host_push"); r = platform()->host_mem_push(staging.cp_addr); }
         if (r == VX_SUCCESS)
             r = cp_submit_mem_(CP_OPCODE_MEM_WRITE, dev_dst + off,
                                staging.cp_addr, n, physical);
     }
-    host_free(staging.cp_addr);
+    { RTT_SCOPE("memw.host_free"); host_free(staging.cp_addr); }
     return r;
 }
 
@@ -1010,8 +1042,10 @@ vx_result_t Device::cp_submit_mem_read(void* host_dst, uint64_t dev_src,
     if (!host_dst)  return VX_ERR_INVALID_VALUE;
     // Have the CP DMA device->host into a bounded CP-visible host staging
     // buffer chunk by chunk (see cp_submit_mem_write), copying each back.
+    RTT_SCOPE("memr.total");
     HostMem staging;
-    auto r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging);
+    vx_result_t r;
+    { RTT_SCOPE("memr.host_alloc"); r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging); }
     if (r != VX_SUCCESS) return r;
     auto dst = static_cast<uint8_t*>(host_dst);
     for (uint64_t off = 0; off < size && r == VX_SUCCESS; off += CP_STAGING_CHUNK) {
@@ -1022,12 +1056,10 @@ vx_result_t Device::cp_submit_mem_read(void* host_dst, uint64_t dev_src,
         // memory the host copy is stale until pulled. The submit's Q_SEQNUM
         // poll has already fenced on the completion line, so the pull reads
         // settled bytes.
-        if (r == VX_SUCCESS)
-            r = platform()->host_mem_pull(staging.cp_addr);
-        if (r == VX_SUCCESS)
-            std::memcpy(dst + off, staging.host_ptr, n);
+        if (r == VX_SUCCESS) { RTT_SCOPE("memr.host_pull"); r = platform()->host_mem_pull(staging.cp_addr); }
+        if (r == VX_SUCCESS) { RTT_SCOPE("memr.memcpy"); std::memcpy(dst + off, staging.host_ptr, n); }
     }
-    host_free(staging.cp_addr);
+    { RTT_SCOPE("memr.host_free"); host_free(staging.cp_addr); }
     return r;
 }
 
