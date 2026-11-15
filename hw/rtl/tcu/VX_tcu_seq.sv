@@ -2618,6 +2618,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     assign os_cmpl_ev  = 1'b0;
     assign os_cmpl_wid = '0;
     `UNUSED_VAR (dq_sf_j)
+    for (genvar i = 0; i < DQ_SFD; ++i) begin : g_dq_sf_s_unused
+        `UNUSED_VAR (dq_sf_s[i])
+    end
 `endif
     for (genvar b = 0; b < NB; ++b) begin : g_dqs_done
         assign dqs_done[b] = dq_fin && (cx_b[dq_rc] == BK_W'(b));
