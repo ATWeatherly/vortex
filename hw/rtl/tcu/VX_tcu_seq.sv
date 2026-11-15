@@ -343,6 +343,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         logic                  fp;        // tacc.st fp32 dequant to global (VX_CFG_TCU_SEQ_STF)
         logic                  nc;        // fp store bypasses the L1 data cache (ctl bit 10)
         logic                  os;        // fp results leave through the output write stream (ctl bit 11)
+        logic                  cm;        // ... batch-major: C[dst + m*ACC_STRIDE + 4n] (ctl bit 13, with bit 11)
         logic [31:0]           wsp;       // &ws[n0]: 64 per-weight-row fp32 scales
         logic [31:0]           xsp;       // &xs[m0]: 8 per-batch-column fp32 scales
         logic [6:0]            nlim;      // valid weight rows 1..64
@@ -486,6 +487,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // (VX_CFG_TCU_SEQ_OSTREAM); completion = the tile's last write response. Same contract as bit 10.
 `ifdef VX_CFG_TCU_SEQ_OSTREAM
     wire        sc_os    = f_rs2[11] && f_rs2[9];
+    wire        sc_cm    = f_rs2[13] && sc_os;   // batch-major C (tgemm_isa §3.3; DESIGN.md 3.11)
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[13] || sc_os,
+        ("%t: *** %s tacc.st ctl bit 13 (batch-major C) needs bits 9 and 11", $time, INSTANCE_ID))
 `else
     // without the output stream, LBATCH runs bit-11 stores through the STF unit (interim, exactness only)
     wire        sc_os    = 1'b0;
@@ -729,6 +733,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         f_st.fp     = sc_fp;
         f_st.nc     = sc_nc;
         f_st.os     = sc_os;
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        f_st.cm     = sc_cm;
+    `else
+        f_st.cm     = 1'b0;
+    `endif
     `ifdef VX_CFG_TCU_SEQ_STF
         f_st.wsp    = cfg_r[f_wid][CFG_WSCALE];
         f_st.xsp    = cfg_r[f_wid][CFG_XSCALE];
@@ -2015,7 +2024,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 3'd4: if (dq_rsp[b]) so_ph <= 3'd0;
                 3'd5: begin
                     if (st_rd_gnt) begin
-                        if (sh.os && (so_rs != sh.ns)) so_rs <= so_rs + SL_W'(1);
+                        if (sh.os && sh.cm) begin   // batch-major: slab-outer, bi-inner (each slab completes its 8 rows)
+                            if (so_bi != 6'd31) so_bi <= so_bi + 6'd1;
+                            else if (so_rs != sh.ns) begin so_bi <= '0; so_rs <= so_rs + SL_W'(1); end
+                            else so_bi <= 6'd32;
+                        end else if (sh.os && (so_rs != sh.ns)) so_rs <= so_rs + SL_W'(1);
                         else begin so_rs <= '0; so_bi <= so_bi + 6'd1; end
                     end
                     if (dqs_done[b]) so_ph <= 3'd0;
@@ -2147,8 +2160,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     reg  [3:0]       dq_sf_cnt;
     wire             dq_row_start = dq_os ? (dq_c[0] == 1'b0) : (dq_c[1:0] == 2'd0);
     wire             dq_beat_end  = dq_os ? (dq_c[1:0] == 2'd3) : (dq_c == 3'd7);
+    wire             dq_cm = dq_os && dq_cmd.cm;
+    wire             cm_room;                    // batch-major: the slab buffer of dq_s can take this beat
     wire             dq_can_issue = dq_run && (dq_bf_cnt != 2'd0)
-                                 && (~dq_row_start || ((32'(dq_sf_cnt) + 32'(dq_rows_fl)) < DQ_SFD));
+                                 && (dq_cm ? cm_room : (~dq_row_start || ((32'(dq_sf_cnt) + 32'(dq_rows_fl)) < DQ_SFD)));
     wire [ACC_W-1:0] dq_beat = dq_bf[dq_bf_rp];
     wire             dq_j_in  = dq_os ? dq_c[1] : dq_c[2];
     wire [5:0]       dq_n_in  = {dq_j_in, dq_bi};     // beat bi holds weight columns bi (j=0) and bi + 32 (j=1)
@@ -2243,12 +2258,18 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     end
 `endif
     reg  [2:0]       dq_sf_wp, dq_sf_rp;
-    wire             dq_sf_push = dq_row_done && ~dq_row_skip;
+    wire             cm_push;                    // batch-major: the slab drainer pushes a piece (8 n of one batch row)
+    wire             cm_skip;                    // ... or skips one (beyond mlim / nlim)
+    wire [31:0]      cm_pa;                      // ... its address
+    wire [255:0]     cm_pd;                      // ... its data
+    wire [7:0]       cm_pm;                      // ... its word mask (n < nlim)
+    wire             cm_pj;                      // ... its open-burst slot
+    wire             dq_sf_push = dq_cm ? cm_push : (dq_row_done && ~dq_row_skip);
     // output stream (ctl bit 11): rows leave the store FIFO to the burst writer instead of the LSU
     wire             os_pop;          // the burst writer takes the FIFO head this cycle
     wire             os_flushed;      // ... and has closed the tile's open bursts (1 when not streaming)
     reg  [DQ_SFD-1:0] dq_sf_j;        // FIFO entry's weight row is in the upper half (n >= 32): open-burst slot
-    reg  [SL_W-1:0]  dq_sf_s [DQ_SFD];// ... its slab (batch columns 8s ..)
+    reg  [7:0]       dq_sf_m [DQ_SFD];// ... its word mask (ostream: batch columns < mlim, or batch-major n < nlim)
     wire             dq_st_req  = dq_run && (dq_sf_cnt != 4'd0) && ~dq_cmd.os;
     reg  [10:0]      dq_retired;      // row pieces done: 64 (STF) / 64 * S (ostream)
     wire [10:0]      dq_npieces = 11'(64 * (32'(dq_cmd.ns) + 1));
@@ -2334,7 +2355,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 if (dq_os) begin
                     dq_c <= {1'b0, dq_c[1:0] + 2'd1};
                     if (dq_beat_end) begin
-                        if (dq_s == dq_cmd.ns) begin dq_s <= '0; dq_bi <= dq_bi + 5'd1; end
+                        if (dq_cm) begin
+                            dq_bi <= dq_bi + 5'd1;
+                            if (dq_bi == 5'd31) dq_s <= dq_s + SL_W'(1);
+                        end else if (dq_s == dq_cmd.ns) begin dq_s <= '0; dq_bi <= dq_bi + 5'd1; end
                         else dq_s <= dq_s + SL_W'(1);
                     end
                 end else begin
@@ -2347,7 +2371,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             end else begin
                 if (dq_ov && (dq_omp != 2'd3)) begin dq_rowb[{dq_omp, 1'b0}] <= dq_o0; dq_rowb[{dq_omp, 1'b1}] <= dq_o1; end
             end
-            if (dq_run) dq_retired <= dq_retired + 11'(dq_row_skip) + 11'(dq_st_fire) + 11'(os_pop);
+            if (dq_run) dq_retired <= dq_retired + 11'(dq_cm ? cm_skip : dq_row_skip) + 11'(dq_st_fire) + 11'(os_pop);
             if (dq_fin) begin
                 dq_run <= 1'b0; cx_v[dq_rc] <= 1'b0; cx_old <= ~dq_rc;
             end
@@ -2359,10 +2383,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             dq_rows_fl <= dq_rows_fl + 4'(dq_can_issue && dq_row_start) - 4'(dq_row_done);
             if (dq_sf_push) begin
                 dq_sf_n[dq_sf_wp] <= dq_on;
-                dq_sf_j[dq_sf_wp] <= dq_on[5];
-                dq_sf_s[dq_sf_wp] <= dq_os ? dq_os_s : '0;
-                dq_sf_a[dq_sf_wp] <= dq_cmd.dst + 32'(dq_on) * dq_cmd.stride + (dq_os ? 32'(dq_os_s) * 32 : 32'd0);
-                dq_sf_d[dq_sf_wp] <= dq_os ? {dq_o[3], dq_o[2], dq_o[1], dq_o[0], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]}
+                dq_sf_j[dq_sf_wp] <= dq_cm ? cm_pj : dq_on[5];
+                for (integer i = 0; i < 8; ++i)
+                    dq_sf_m[dq_sf_wp][i] <= dq_cm ? cm_pm[i] : ((32'(dq_os ? dq_os_s : '0) * 8 + i) < 32'(dq_cmd.mlim));
+                dq_sf_a[dq_sf_wp] <= dq_cm ? cm_pa : (dq_cmd.dst + 32'(dq_on) * dq_cmd.stride + (dq_os ? 32'(dq_os_s) * 32 : 32'd0));
+                dq_sf_d[dq_sf_wp] <= dq_cm ? cm_pd
+                                   : dq_os ? {dq_o[3], dq_o[2], dq_o[1], dq_o[0], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]}
                                            : {dq_o1, dq_o0, dq_rowb[5], dq_rowb[4], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]};
                 dq_sf_wp <= dq_sf_wp + 3'd1;
             end
@@ -2403,6 +2429,68 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             end
         end
     end
+`endif
+
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // -----------------------------------------------------------------------------------------------------------
+    // Batch-major C (tacc.st ctl bit 13, DESIGN.md 3.11): beats arrive slab-outer / bi-inner. The 4 lanes' values
+    // (one weight row n, batch rows m = 4mp + k of slab s) go into a slab buffer [8 m][64 n] (two, alternating
+    // slabs); a full slab (its 128 output cycles) is drained as pieces of 8 n of one batch row
+    // (dst + (8s + m)*ACC_STRIDE + 32q) into the store FIFO, which the burst writer merges into one run per row.
+    // -----------------------------------------------------------------------------------------------------------
+    reg  [31:0]      cmb [2][8][64];
+    reg  [1:0]       cm_st [2];                  // 0 free, 1 filling, 2 full (draining)
+    reg  [SL_W-1:0]  cm_sl [2];                  // the slab a buffer holds
+    reg  [7:0]       cm_oc [2];                  // output cycles written (128 = the slab is complete)
+    wire             cm_ib = dq_s[0];            // buffer of the issuing slab
+    assign cm_room = (cm_st[cm_ib] == 2'd0) || ((cm_st[cm_ib] == 2'd1) && (cm_sl[cm_ib] == dq_s));
+    wire             cm_ob = dq_os_s[0];         // buffer of the slab leaving the pipe
+    wire             cm_wr = dq_cm && dq_ov;
+    // drainer
+    reg              cm_db;                      // buffer drained next (slabs alternate)
+    reg  [2:0]       cm_dm, cm_dq;               // batch row, 8-n group
+    wire             cm_dv  = dq_run && dq_cm && (cm_st[cm_db] == 2'd2);
+    wire [31:0]      cm_mab = 32'(cm_sl[cm_db]) * 8 + 32'(cm_dm);    // absolute batch row
+    wire             cm_dsk = (cm_mab >= 32'(dq_cmd.mlim)) || ((32'(cm_dq) * 8) >= 32'(dq_cmd.nlim));
+    assign cm_skip = cm_dv && cm_dsk;
+    assign cm_push = cm_dv && ~cm_dsk && (dq_sf_cnt < 4'(DQ_SFD));
+    wire             cm_adv = cm_skip || cm_push;
+    assign cm_pa = dq_cmd.dst + cm_mab * dq_cmd.stride + 32'(cm_dq) * 32;
+    assign cm_pj = cm_dm[0];
+    for (genvar i = 0; i < 8; ++i) begin : g_cm_pd
+        assign cm_pd[i*32 +: 32] = cmb[cm_db][cm_dm][32'(cm_dq) * 8 + i];
+        assign cm_pm[i] = (32'(cm_dq) * 8 + i) < 32'(dq_cmd.nlim);
+    end
+    always_ff @(posedge clk) begin
+        if (reset || ~dq_run) begin
+            cm_st[0] <= 2'd0; cm_st[1] <= 2'd0; cm_oc[0] <= '0; cm_oc[1] <= '0; cm_db <= 1'b0; cm_dm <= '0; cm_dq <= '0;
+        end else begin
+            if (dq_cm && dq_can_issue && (cm_st[cm_ib] == 2'd0)) begin cm_st[cm_ib] <= 2'd1; cm_sl[cm_ib] <= dq_s; end
+            if (cm_wr) begin
+                if (cm_oc[cm_ob] == 8'd127) begin cm_oc[cm_ob] <= '0; cm_st[cm_ob] <= 2'd2; end
+                else cm_oc[cm_ob] <= cm_oc[cm_ob] + 8'd1;
+            end
+            if (cm_adv) begin
+                cm_dq <= cm_dq + 3'd1;
+                if (cm_dq == 3'd7) begin
+                    cm_dm <= cm_dm + 3'd1;
+                    if (cm_dm == 3'd7) begin cm_st[cm_db] <= 2'd0; cm_db <= ~cm_db; end
+                end
+            end
+        end
+        if (cm_wr) begin
+            for (integer k = 0; k < 4; ++k) cmb[cm_ob][{dq_omp[0], 2'(k)}][dq_on] <= dq_o[k];
+        end
+    end
+    `RUNTIME_ASSERT(~(cm_wr && (cm_st[cm_ob] != 2'd1)), ("%t: *** %s batch-major C: write to a slab buffer not filling", $time, INSTANCE_ID))
+`else
+    assign cm_room = 1'b0;
+    assign cm_push = 1'b0;
+    assign cm_skip = 1'b0;
+    assign cm_pa   = '0;
+    assign cm_pd   = '0;
+    assign cm_pm   = '0;
+    assign cm_pj   = 1'b0;
 `endif
 
 `ifdef VX_CFG_TCU_SEQ_OSTREAM
@@ -2566,7 +2654,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 ob_end[oh_j] <= oh_e;
                 ob_nbt[ow_buf] <= 5'(oh_lastb - 32'(ow_base)) + 5'd1;
                 for (integer i = 0; i < 8; ++i) begin
-                    if ((4'(i) >= oh_skip) && (4'(i) < oh_skip + oh_cnt) && ((32'(dq_sf_s[dq_sf_rp]) * 8 + i) < 32'(dq_cmd.mlim))) begin
+                    if ((4'(i) >= oh_skip) && (4'(i) < oh_skip + oh_cnt) && dq_sf_m[dq_sf_rp][i]) begin
                         automatic logic [4:0] wp = 5'(oh_w) + 5'(4'(i) - oh_skip);
                         automatic logic [3:0] bt = ow_b0 + 4'(wp[4]);
                         ob_wen[ow_buf][bt][wp[3:0]] <= 1'b1;
@@ -2618,8 +2706,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     assign os_cmpl_ev  = 1'b0;
     assign os_cmpl_wid = '0;
     `UNUSED_VAR (dq_sf_j)
-    for (genvar i = 0; i < DQ_SFD; ++i) begin : g_dq_sf_s_unused
-        `UNUSED_VAR (dq_sf_s[i])
+    for (genvar i = 0; i < DQ_SFD; ++i) begin : g_dq_sf_m_unused
+        `UNUSED_VAR (dq_sf_m[i])
     end
 `endif
     for (genvar b = 0; b < NB; ++b) begin : g_dqs_done
