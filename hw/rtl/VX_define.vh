@@ -153,6 +153,15 @@
 `else
     `define TCU_LMEM_PORT_ENABLED 0
 `endif
+// Output write stream (VX_CFG_TCU_SEQ_OSTREAM): needs the fp32 dequant unit and the stream masters.
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    `ifndef VX_CFG_TCU_SEQ_STF
+        `error "VX_CFG_TCU_SEQ_OSTREAM requires VX_CFG_TCU_SEQ_STF"
+    `endif
+    `ifndef VX_CFG_TSU_ENABLE
+        `error "VX_CFG_TCU_SEQ_OSTREAM requires VX_CFG_TSU_ENABLE (it writes through stream master 0)"
+    `endif
+`endif
 `ifdef TCU_META_ENABLE
     `define TCU_MEMCLIENT_ENABLE
 `elsif VX_CFG_TCU_SEQ_ENABLE

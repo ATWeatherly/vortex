@@ -1592,6 +1592,10 @@ package VX_gpu_pkg;
     localparam VX_STR_BEAT_WIDTH = `UP(`CLOG2(VX_STR_NUM_BEATS));
     localparam VX_STR_ADDR_WIDTH = `VX_CFG_TSU_ADDR_WIDTH - `CLOG2(VX_STR_BURST_SIZE);
     localparam VX_STR_TAG_WIDTH  = UUID_WIDTH + `CLOG2(`VX_CFG_TSU_MAX_INFLIGHT);
+    // Output write stream (VX_CFG_TCU_SEQ_OSTREAM): beat-addressed write bursts of up to 16 beats on stream master 0
+    localparam VX_OWR_BEAT_SIZE  = `VX_CFG_PLATFORM_MEMORY_DATA_SIZE;
+    localparam VX_OWR_ADDR_WIDTH = `VX_CFG_TSU_ADDR_WIDTH - `CLOG2(VX_OWR_BEAT_SIZE);
+    localparam VX_OWR_LEN_WIDTH  = 4;
 
     ////////////////////////// Icache Parameters //////////////////////////////
 

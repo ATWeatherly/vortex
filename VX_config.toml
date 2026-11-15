@@ -346,6 +346,10 @@ VX_CFG_TCU_SEQ_NO_LDW = false
 # tgemm (ctl[27:24] = S-1), 128-row tbuf.ldx, stream tacc.st fp (ctl[31:28] = S-1, LIMITS mlim [15:8]). SimX golden
 # model only for now (RTL: seq-area / seq-only). Off by default; off = today's encoding and timing exactly.
 VX_CFG_TCU_SEQ_LBATCH = false
+# Output stream (large-batch plan L5-L8, agent/tmp/lbatch/DESIGN.md section 3): tacc.st ctl bit 11 (with bit 9) writes
+# the fp32 dequant results as AXI write bursts on a dedicated write side of stream master 0 instead of 32 B LSU
+# row stores; completion = the last write response. Requires VX_CFG_TCU_SEQ_STF and VX_CFG_TSU_ENABLE; v1: one core.
+VX_CFG_TCU_SEQ_OSTREAM = false
 
 [dxa]
 # Cluster-level DXA engine count, decoupled from cores/socket size.

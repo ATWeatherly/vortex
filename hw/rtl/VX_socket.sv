@@ -37,6 +37,9 @@ module VX_socket import VX_gpu_pkg::*, VX_tlb_pkg::*;
     // Memory
     VX_mem_bus_if.master    mem_bus_if [L1_MEM_PORTS],
     VX_stream_bus_if.master str_bus_if [`UP(SOCKET_STR_PORTS)],   // tile-stream masters (1 dummy when the TSU is off)
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    VX_owr_bus_if.master    owr_bus_if [1],   // output write stream (v1: one core)
+`endif
 
 `ifdef VX_CFG_VM_ENABLE
     // TLB miss/fill fabric up to the cluster walker (socket-arbitrated).
@@ -940,6 +943,9 @@ module VX_socket import VX_gpu_pkg::*, VX_tlb_pkg::*;
             .wl_done        (sock_wl_done),
         `endif
         `endif
+        `endif
+        `ifdef VX_CFG_TCU_SEQ_OSTREAM
+            .owr_bus_if     (owr_bus_if),
         `endif
 
         `ifdef VX_CFG_EXT_TEX_ENABLE

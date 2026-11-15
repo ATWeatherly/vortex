@@ -42,6 +42,9 @@ module vortex_afu #(
 	// Tile-stream AXI4 read masters (platforms.mk: m_axi_str_<i>:HBM[<i>])
 	`MP_REPEAT (`VX_CFG_STREAM_NUM_MASTERS, GEN_AXI_STR, MP_COMMA),
 `endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+	`GEN_AXI_STR0_W,
+`endif
 
     // AXI4 host-memory master interface (CP command ring + host side of DMA)
 	`GEN_AXI_HOST,
@@ -97,6 +100,9 @@ module vortex_afu #(
 	`endif
 	`ifdef VX_CFG_TSU_ENABLE
 		`MP_REPEAT (`VX_CFG_STREAM_NUM_MASTERS, AXI_STR_ARGS, MP_COMMA),
+	`ifdef VX_CFG_TCU_SEQ_OSTREAM
+		`AXI_STR0_W_ARGS,
+	`endif
 	`endif
 		`AXI_HOST_ARGS,
 		.s_axi_ctrl_awvalid (s_axi_ctrl_awvalid),

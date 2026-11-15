@@ -53,6 +53,9 @@ module VX_tcu_unit import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     input  VX_dxa_pkg::dxa_wland_done_t wl_done,
 `endif
 `endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    VX_owr_bus_if.master    owr_bus_if [1],   // output write stream (TCU sequencer fp32 results)
+`endif
 
     // Inputs
     VX_dispatch_if.slave    dispatch_if [`VX_CFG_ISSUE_WIDTH],
@@ -133,6 +136,9 @@ module VX_tcu_unit import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         .wl_beat       (wl_beat),
         .wl_done_valid (wl_done_valid),
         .wl_done       (wl_done),
+    `endif
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        .owr_bus_if    (owr_bus_if[0]),
     `endif
         .mem_if        (tcu_mem_if),
         .lmem_if       (tcu_lmem_if)
@@ -319,6 +325,9 @@ module VX_tcu_unit import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         .wl_beat       (wl_beat),
         .wl_done_valid (wl_done_valid),
         .wl_done       (wl_done),
+    `endif
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        .owr_bus_if    (owr_bus_if[0]),
     `endif
         .mem_if        (tcu_mem_if),
         .lmem_if       (tcu_lmem_in_if[1])

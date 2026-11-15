@@ -55,6 +55,21 @@ module rtlsim_shim import VX_gpu_pkg::*; #(
     output wire                             str_rsp_ready [VX_STR_PORTS],
 `endif
 
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // Output write stream (the C++ shim models the write side of stream master 0)
+    output wire                             owr_req_valid,
+    output wire [VX_OWR_ADDR_WIDTH-1:0]     owr_req_addr,
+    output wire [VX_OWR_LEN_WIDTH-1:0]      owr_req_len,
+    input  wire                             owr_req_ready,
+    output wire                             owr_dat_valid,
+    output wire [VX_OWR_BEAT_SIZE*8-1:0]    owr_dat_data,
+    output wire [VX_OWR_BEAT_SIZE-1:0]      owr_dat_strb,
+    output wire                             owr_dat_last,
+    input  wire                             owr_dat_ready,
+    input  wire                             owr_rsp_valid,
+    output wire                             owr_rsp_ready,
+`endif
+
     // DCR write/read request
     input  wire                             dcr_req_valid,
     input  wire                             dcr_req_rw,
@@ -120,6 +135,19 @@ module rtlsim_shim import VX_gpu_pkg::*; #(
         .str_rsp_beat   (str_rsp_beat),
         .str_rsp_tag    (str_rsp_tag),
         .str_rsp_ready  (str_rsp_ready),
+    `endif
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        .owr_req_valid  (owr_req_valid),
+        .owr_req_addr   (owr_req_addr),
+        .owr_req_len    (owr_req_len),
+        .owr_req_ready  (owr_req_ready),
+        .owr_dat_valid  (owr_dat_valid),
+        .owr_dat_data   (owr_dat_data),
+        .owr_dat_strb   (owr_dat_strb),
+        .owr_dat_last   (owr_dat_last),
+        .owr_dat_ready  (owr_dat_ready),
+        .owr_rsp_valid  (owr_rsp_valid),
+        .owr_rsp_ready  (owr_rsp_ready),
     `endif
 
         .dcr_req_valid  (dcr_req_valid),

@@ -50,6 +50,21 @@ module Vortex import VX_gpu_pkg::*, VX_trace_pkg::*, VX_tlb_pkg::*; (
     output wire                             str_rsp_ready [VX_STR_PORTS],
 `endif
 
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // Output write stream (TCU sequencer fp32 results): write bursts for the write side of stream master 0
+    output wire                             owr_req_valid,
+    output wire [VX_OWR_ADDR_WIDTH-1:0]     owr_req_addr,
+    output wire [VX_OWR_LEN_WIDTH-1:0]      owr_req_len,
+    input  wire                             owr_req_ready,
+    output wire                             owr_dat_valid,
+    output wire [VX_OWR_BEAT_SIZE*8-1:0]    owr_dat_data,
+    output wire [VX_OWR_BEAT_SIZE-1:0]      owr_dat_strb,
+    output wire                             owr_dat_last,
+    input  wire                             owr_dat_ready,
+    input  wire                             owr_rsp_valid,
+    output wire                             owr_rsp_ready,
+`endif
+
     // DCR write request
     input  wire                             dcr_req_valid,
     input  wire                             dcr_req_rw,
@@ -370,6 +385,27 @@ module Vortex import VX_gpu_pkg::*, VX_trace_pkg::*, VX_tlb_pkg::*; (
     );
 
     // Generate all clusters
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // v1: one core in the device owns the output stream
+    `STATIC_ASSERT(`VX_CFG_NUM_CLUSTERS * `VX_CFG_NUM_CORES == 1, ("VX_CFG_TCU_SEQ_OSTREAM v1 supports one core"))
+    VX_owr_bus_if #(
+        .BEAT_SIZE  (VX_OWR_BEAT_SIZE),
+        .ADDR_WIDTH (VX_OWR_ADDR_WIDTH),
+        .LEN_WIDTH  (VX_OWR_LEN_WIDTH)
+    ) owr_bus_if[1]();
+    assign owr_req_valid = owr_bus_if[0].req_valid;
+    assign owr_req_addr  = owr_bus_if[0].req_data.addr;
+    assign owr_req_len   = owr_bus_if[0].req_data.len;
+    assign owr_bus_if[0].req_ready = owr_req_ready;
+    assign owr_dat_valid = owr_bus_if[0].dat_valid;
+    assign owr_dat_data  = owr_bus_if[0].dat_data.data;
+    assign owr_dat_strb  = owr_bus_if[0].dat_data.strb;
+    assign owr_dat_last  = owr_bus_if[0].dat_data.last;
+    assign owr_bus_if[0].dat_ready = owr_dat_ready;
+    assign owr_bus_if[0].rsp_valid = owr_rsp_valid;
+    assign owr_rsp_ready = owr_bus_if[0].rsp_ready;
+`endif
+
     for (genvar cluster_id = 0; cluster_id < `VX_CFG_NUM_CLUSTERS; ++cluster_id) begin : g_clusters
 
         VX_cluster #(
@@ -390,6 +426,9 @@ module Vortex import VX_gpu_pkg::*, VX_trace_pkg::*, VX_tlb_pkg::*; (
             .mem_bus_if         (per_cluster_mem_bus_if[cluster_id * L2_MEM_PORTS +: L2_MEM_PORTS]),
 
             .str_bus_if         (str_bus_if[cluster_id * CL_STR_PORTS +: CL_STR_PORTS]),
+        `ifdef VX_CFG_TCU_SEQ_OSTREAM
+            .owr_bus_if         (owr_bus_if),
+        `endif
 
             .kmu_bus_if         (per_cluster_kmu_bus_if[cluster_id +: 1]),
 
