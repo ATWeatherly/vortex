@@ -815,6 +815,17 @@ VX_CSR_MPM_PTW_WALKS    = 0xB0F # PTW walks completed
 VX_CSR_MPM_PTW_WALKS_H  = 0xB8F
 VX_CSR_MPM_PTW_LATENCY  = 0xB10 # PTW total latency cycles
 VX_CSR_MPM_PTW_LATENCY_H = 0xB90
+# AXI main port (Vortex_axi only; zero in rtlsim / wrappers without it). Latencies by Little's law: OUTST / TXN.
+VX_CSR_MPM_AXI_RD_TXN   = 0xB11 # AR handshakes
+VX_CSR_MPM_AXI_RD_TXN_H = 0xB91
+VX_CSR_MPM_AXI_RD_OUTST = 0xB12 # sum over cycles of reads outstanding (AR .. last R)
+VX_CSR_MPM_AXI_RD_OUTST_H = 0xB92
+VX_CSR_MPM_AXI_WR_TXN   = 0xB13 # AW handshakes
+VX_CSR_MPM_AXI_WR_TXN_H = 0xB93
+VX_CSR_MPM_AXI_WR_OUTST = 0xB14 # sum over cycles of writes outstanding (AW .. B)
+VX_CSR_MPM_AXI_WR_OUTST_H = 0xB94
+VX_CSR_MPM_AXI_HELD     = 0xB15 # port-cycles a Vortex memory request is held (trackers / hazard guards / AXI ready)
+VX_CSR_MPM_AXI_HELD_H   = 0xB95
 
 [csr_mpm_dxa]
 # PERF: DXA copy engine (cluster-level, same value on all cores in cluster)
@@ -913,6 +924,16 @@ VX_CSR_MPM_TCU_SEQ_N_ST_H = 0xB9F
 # Core cycles, not block-cycles. On non-SEQ_ONLY builds this address still reads WG_IDLE.
 VX_CSR_MPM_TCU_SEQ_FRONT_BLK = 0xB10
 VX_CSR_MPM_TCU_SEQ_FRONT_BLK_H = 0xB90
+# Output stream (VX_CFG_TCU_SEQ_ONLY + VX_CFG_TCU_SEQ_OSTREAM; per core): reuses the tile-buffer slots TBUF_STALLS /
+# TBUF_CACHE_HITS / LMEM_READS / WG_TBUF, which read 0 on sequencer-only builds otherwise. BRESP latency = OUTST / BURSTS.
+VX_CSR_MPM_TCU_SEQ_OS_BURSTS = 0xB03   # write bursts issued (AW accepted)
+VX_CSR_MPM_TCU_SEQ_OS_BURSTS_H = 0xB83
+VX_CSR_MPM_TCU_SEQ_OS_OUTST = 0xB04    # sum over cycles of bursts in flight (AW .. B)
+VX_CSR_MPM_TCU_SEQ_OS_OUTST_H = 0xB84
+VX_CSR_MPM_TCU_SEQ_OS_WSTALL = 0xB05   # cycles a W beat is presented but not accepted
+VX_CSR_MPM_TCU_SEQ_OS_WSTALL_H = 0xB85
+VX_CSR_MPM_TCU_SEQ_OS_AWSTALL = 0xB0C  # cycles an AW is presented but not accepted
+VX_CSR_MPM_TCU_SEQ_OS_AWSTALL_H = 0xB8C
 # Sequencer-only builds, exact queue-wait split (block-cycles; WGMMA WG_CREDIT / WG_COMMIT / WG_STARVE slots, free there):
 # QWAIT = the disjoint qwait class (no tgemm in fill / MAC / drain, one queued); WAIT_X_EXP / WAIT_W_EXP = wait_x / wait_w
 # restricted to those exposed cycles (wait_x / wait_w themselves also count waits hidden under the previous tgemm's drain).

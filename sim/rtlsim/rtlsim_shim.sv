@@ -110,6 +110,9 @@ module rtlsim_shim import VX_gpu_pkg::*; #(
 
         .clk            (clk),
         .reset          (reset),
+    `ifdef PERF_ENABLE
+        .axi_perf       ('0),
+    `endif
 
         .mem_req_valid  (vx_mem_req_valid),
         .mem_req_rw     (vx_mem_req_rw),

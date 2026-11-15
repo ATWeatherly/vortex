@@ -249,6 +249,36 @@ module Vortex_axi import VX_gpu_pkg::*; #(
     );
 `endif
 
+`ifdef PERF_ENABLE
+    // AXI main-port counters (registered; profiling only): reads AR .. last R, writes AW .. B, held Vortex requests
+    axi_perf_t axi_perf;
+    reg  [7:0] ap_rd_out, ap_wr_out;
+    logic [7:0] ap_rd_txn, ap_wr_txn, ap_rd_done, ap_wr_done, ap_held;
+    always_comb begin
+        ap_rd_txn = '0; ap_wr_txn = '0; ap_rd_done = '0; ap_wr_done = '0; ap_held = '0;
+        for (integer i = 0; i < AXI_NUM_BANKS; ++i) begin
+            ap_rd_txn  = ap_rd_txn  + 8'(m_axi_arvalid[i] && m_axi_arready[i]);
+            ap_wr_txn  = ap_wr_txn  + 8'(m_axi_awvalid[i] && m_axi_awready[i]);
+            ap_rd_done = ap_rd_done + 8'(m_axi_rvalid[i] && m_axi_rready[i] && m_axi_rlast[i]);
+            ap_wr_done = ap_wr_done + 8'(m_axi_bvalid[i] && m_axi_bready[i]);
+        end
+        for (integer i = 0; i < VX_MEM_PORTS; ++i) ap_held = ap_held + 8'(mem_req_valid[i] && ~mem_req_ready[i]);
+    end
+    always @(posedge clk) begin
+        if (reset) begin
+            ap_rd_out <= '0; ap_wr_out <= '0; axi_perf <= '0;
+        end else begin
+            ap_rd_out <= ap_rd_out + ap_rd_txn - ap_rd_done;
+            ap_wr_out <= ap_wr_out + ap_wr_txn - ap_wr_done;
+            axi_perf.rd_txn   <= ap_rd_txn;
+            axi_perf.wr_txn   <= ap_wr_txn;
+            axi_perf.rd_outst <= ap_rd_out;
+            axi_perf.wr_outst <= ap_wr_out;
+            axi_perf.held     <= ap_held;
+        end
+    end
+`endif
+
     `SCOPE_IO_SWITCH (1);
 
     Vortex vortex (
@@ -256,6 +286,9 @@ module Vortex_axi import VX_gpu_pkg::*; #(
 
         .clk            (clk),
         .reset          (reset),
+    `ifdef PERF_ENABLE
+        .axi_perf       (axi_perf),
+    `endif
 
         .mem_req_valid  (mem_req_valid),
         .mem_req_rw     (mem_req_rw),

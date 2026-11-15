@@ -719,6 +719,9 @@ module vortex_afu import ccip_if_pkg::*; import local_mem_cfg_pkg::*; import VX_
 
         .clk            (clk),
         .reset          (vx_reset),
+    `ifdef PERF_ENABLE
+        .axi_perf       ('0),
+    `endif
 
         .mem_req_valid  (vx_mem_req_valid),
         .mem_req_rw     (vx_mem_req_rw),

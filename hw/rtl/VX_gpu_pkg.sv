@@ -1308,6 +1308,11 @@ package VX_gpu_pkg;
         logic [PERF_CTR_BITS-1:0] qwait;       // block-cycles of the disjoint qwait class (no tgemm in the pipe, one queued)
         logic [PERF_CTR_BITS-1:0] wait_x_exp;  // wait_x restricted to qwait cycles (not hidden under a drain)
         logic [PERF_CTR_BITS-1:0] wait_w_exp;  // wait_w restricted to qwait cycles
+        // output stream (VX_CFG_TCU_SEQ_OSTREAM)
+        logic [PERF_CTR_BITS-1:0] os_bursts;   // write bursts issued (AW accepted)
+        logic [PERF_CTR_BITS-1:0] os_outst;    // sum over cycles of bursts in flight (AW .. B): BRESP latency = / bursts
+        logic [PERF_CTR_BITS-1:0] os_wstall;   // cycles a W beat is presented but not accepted
+        logic [PERF_CTR_BITS-1:0] os_awstall;  // cycles an AW is presented but not accepted
     } tcu_seq_perf_t;
 `endif
 `endif
@@ -1316,7 +1321,22 @@ package VX_gpu_pkg;
         logic [PERF_CTR_BITS-1:0] reads;
         logic [PERF_CTR_BITS-1:0] writes;
         logic [PERF_CTR_BITS-1:0] latency;
+        // AXI main port (Vortex_axi: the VX_mem_to_axi master side; zero where Vortex is not behind Vortex_axi)
+        logic [PERF_CTR_BITS-1:0] axi_rd_txn;    // AR handshakes
+        logic [PERF_CTR_BITS-1:0] axi_rd_outst;  // sum over cycles of reads outstanding (AR .. last R): latency = / txn
+        logic [PERF_CTR_BITS-1:0] axi_wr_txn;    // AW handshakes
+        logic [PERF_CTR_BITS-1:0] axi_wr_outst;  // sum over cycles of writes outstanding (AW .. B): BRESP latency = / txn
+        logic [PERF_CTR_BITS-1:0] axi_held;      // cycles a Vortex memory request is held (trackers, hazards, AXI ready)
     } mem_perf_t;
+
+    // per-cycle AXI main-port events, Vortex_axi -> Vortex (accumulated into mem_perf)
+    typedef struct packed {
+        logic [7:0] rd_txn;
+        logic [7:0] rd_outst;
+        logic [7:0] wr_txn;
+        logic [7:0] wr_outst;
+        logic [7:0] held;
+    } axi_perf_t;
 
 `ifdef VX_CFG_EXT_DXA_ENABLE
     typedef struct packed {

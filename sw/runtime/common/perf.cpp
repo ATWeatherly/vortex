@@ -665,6 +665,17 @@ extern "C" vx_result_t vx_device_dump_perf(vx_device_h hdevice, FILE *stream) {
       double avg_lat = safe_div((double)lat, (double)r);
       perf_print(stream, "memory: reqs=%" PRIu64 " (r=%" PRIu64 ", w=%" PRIu64 "), lat=%.1f cyc, bank_st=%" PRIu64 " (utility=%d%%)",
                  r + w, r, w, avg_lat, bst, calc_utility(r + w, bst));
+#ifdef VX_CSR_MPM_AXI_RD_TXN
+      uint64_t ar = 0, aro = 0, aw = 0, awo = 0, ah = 0;   // AXI main port (zero where Vortex is not behind Vortex_axi)
+      CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_AXI_RD_TXN,   0, &ar),  { return err; });
+      CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_AXI_RD_OUTST, 0, &aro), { return err; });
+      CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_AXI_WR_TXN,   0, &aw),  { return err; });
+      CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_AXI_WR_OUTST, 0, &awo), { return err; });
+      CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_AXI_HELD,     0, &ah),  { return err; });
+      if (ar | aw | ah)
+        perf_print(stream, "axi: rd_txn=%" PRIu64 " (lat=%.1f cyc), wr_txn=%" PRIu64 " (bresp_lat=%.1f cyc), held=%" PRIu64,
+                   ar, safe_div((double)aro, (double)ar), aw, safe_div((double)awo, (double)aw), ah);
+#endif
     }
   } break;
 
@@ -812,6 +823,17 @@ extern "C" vx_result_t vx_device_dump_perf(vx_device_h hdevice, FILE *stream) {
       CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_UOPS,         core_id, &uops),      { return err; });
       CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_EXEC_STALLS,  core_id, &exec_stalls), { return err; });
       CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_BUSY,         core_id, &busy),      { return err; });
+#ifdef VX_CSR_MPM_TCU_SEQ_OS_BURSTS
+      if (wg_instrs == 0 && tbuf_stalls != 0) {
+        // sequencer-only + output-stream build: the tile-buffer slots carry the output-stream counters
+        uint64_t aws = 0;
+        CHECK_ERR(vx_device_mpm_query(hdevice, mpm_class, VX_CSR_MPM_TCU_SEQ_OS_AWSTALL, core_id, &aws), { return err; });
+        perf_print_core(stream, core_id,
+          "tcu_seq_ostream: bursts=%" PRIu64 ", bresp_lat=%.1f cyc (outst_sum=%" PRIu64 "), wstall=%" PRIu64 ", awstall=%" PRIu64,
+          tbuf_stalls, safe_div((double)tbuf_cache_hits, (double)tbuf_stalls), tbuf_cache_hits, lmem_reads, aws);
+        tbuf_stalls = tbuf_cache_hits = lmem_reads = 0;
+      }
+#endif
       perf_print_core(stream, core_id,
         "tcu: tbuf_stalls=%" PRIu64 ", tbuf_cache_hits=%" PRIu64 ", lmem_reads=%" PRIu64,
         tbuf_stalls, tbuf_cache_hits, lmem_reads);

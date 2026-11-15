@@ -50,6 +50,11 @@ module Vortex import VX_gpu_pkg::*, VX_trace_pkg::*, VX_tlb_pkg::*; (
     output wire                             str_rsp_ready [VX_STR_PORTS],
 `endif
 
+`ifdef PERF_ENABLE
+    // AXI main-port events (Vortex_axi; '0 from other wrappers)
+    input  axi_perf_t                       axi_perf,
+`endif
+
 `ifdef VX_CFG_TCU_SEQ_OSTREAM
     // Output write stream (TCU sequencer fp32 results): write bursts for the write side of stream master 0
     output wire                             owr_req_valid,
@@ -503,6 +508,11 @@ module Vortex import VX_gpu_pkg::*, VX_trace_pkg::*, VX_tlb_pkg::*; (
             mem_perf.reads <= mem_perf.reads + PERF_CTR_BITS'(perf_mem_reads_per_cycle);
             mem_perf.writes <= mem_perf.writes + PERF_CTR_BITS'(perf_mem_writes_per_cycle);
             mem_perf.latency <= mem_perf.latency + perf_mem_pending_reads;
+            mem_perf.axi_rd_txn   <= mem_perf.axi_rd_txn   + PERF_CTR_BITS'(axi_perf.rd_txn);
+            mem_perf.axi_rd_outst <= mem_perf.axi_rd_outst + PERF_CTR_BITS'(axi_perf.rd_outst);
+            mem_perf.axi_wr_txn   <= mem_perf.axi_wr_txn   + PERF_CTR_BITS'(axi_perf.wr_txn);
+            mem_perf.axi_wr_outst <= mem_perf.axi_wr_outst + PERF_CTR_BITS'(axi_perf.wr_outst);
+            mem_perf.axi_held     <= mem_perf.axi_held     + PERF_CTR_BITS'(axi_perf.held);
         end
     end
 

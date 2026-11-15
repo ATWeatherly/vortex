@@ -13,6 +13,12 @@
 
 `include "VX_define.vh"
 
+`ifdef VX_CFG_TCU_SEQ_ONLY
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+`define VX_CSR_TCU_SEQ_OS_SLOTS   // output-stream counters reuse the WGMMA tile-buffer CSR slots
+`endif
+`endif
+
 `ifdef VX_CFG_EXT_F_ENABLE
 `include "VX_fpu_define.vh"
 `endif
@@ -525,6 +531,12 @@ import VX_fpu_pkg::*;
                         `CSR_READ_64(`VX_CSR_MPM_LMEM_BANK_ST, dcr_data_w, sysmem_perf.lmem.bank_stalls);
                         // PERF: coalescer
                         `CSR_READ_64(`VX_CSR_MPM_COALESCER_MISS, dcr_data_w, sysmem_perf.coalescer.misses);
+                        // PERF: AXI main port (Vortex_axi; zero on wrappers without it)
+                        `CSR_READ_64(`VX_CSR_MPM_AXI_RD_TXN,   dcr_data_w, sysmem_perf.mem.axi_rd_txn);
+                        `CSR_READ_64(`VX_CSR_MPM_AXI_RD_OUTST, dcr_data_w, sysmem_perf.mem.axi_rd_outst);
+                        `CSR_READ_64(`VX_CSR_MPM_AXI_WR_TXN,   dcr_data_w, sysmem_perf.mem.axi_wr_txn);
+                        `CSR_READ_64(`VX_CSR_MPM_AXI_WR_OUTST, dcr_data_w, sysmem_perf.mem.axi_wr_outst);
+                        `CSR_READ_64(`VX_CSR_MPM_AXI_HELD,     dcr_data_w, sysmem_perf.mem.axi_held);
                     `ifdef VX_CFG_VM_ENABLE
                         // PERF: VM/MMU (icache + dcache MMU summed)
                         `CSR_READ_64(`VX_CSR_MPM_TLB_READS,   dcr_data_w, pipeline_perf.mmu.tlb_reads);
@@ -560,9 +572,16 @@ import VX_fpu_pkg::*;
                 `ifdef VX_CFG_EXT_TCU_ENABLE
                     `VX_DCR_MPM_CLASS_TCU: begin
                         case (dcr_addr)
+                    `ifdef VX_CSR_TCU_SEQ_OS_SLOTS
+                        // TBUF_STALLS / TBUF_CACHE_HITS / LMEM_READS slots (no WGMMA tile buffer): output stream
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_OS_BURSTS,  dcr_data_w, pipeline_perf.tcu_seq.os_bursts);
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_OS_OUTST,   dcr_data_w, pipeline_perf.tcu_seq.os_outst);
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_OS_WSTALL,  dcr_data_w, pipeline_perf.tcu_seq.os_wstall);
+                    `else
                         `CSR_READ_64(`VX_CSR_MPM_TCU_TBUF_STALLS,      dcr_data_w, pipeline_perf.tcu.tbuf_stalls);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_TBUF_CACHE_HITS, dcr_data_w, pipeline_perf.tcu.tbuf_cache_hits);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_LMEM_READS,     dcr_data_w, pipeline_perf.tcu.lmem_reads);
+                    `endif
                     `ifdef VX_CSR_MPM_TCU_UOPS
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WGMMA_INSTRS,   dcr_data_w, pipeline_perf.tcu.wgmma_instrs);
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WGMMA_STALLS,   dcr_data_w, pipeline_perf.tcu.wgmma_stalls);
@@ -572,7 +591,11 @@ import VX_fpu_pkg::*;
                     `endif
                     `ifdef VX_CSR_MPM_TCU_WG_LOCKSTEP
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_LOCKSTEP,    dcr_data_w, pipeline_perf.tcu.wg_lockstep_stalls);
+                    `ifdef VX_CSR_TCU_SEQ_OS_SLOTS
+                        `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_OS_AWSTALL, dcr_data_w, pipeline_perf.tcu_seq.os_awstall);  // WG_TBUF slot
+                    `else
                         `CSR_READ_64(`VX_CSR_MPM_TCU_WG_TBUF,        dcr_data_w, pipeline_perf.tcu.wg_tbuf_stalls);
+                    `endif
                     `ifdef VX_CFG_TCU_SEQ_ONLY
                         // WG_CREDIT / WG_COMMIT / WG_STARVE slots (no WGMMA): exact sequencer queue-wait split
                         `CSR_READ_64(`VX_CSR_MPM_TCU_SEQ_QWAIT,      dcr_data_w, pipeline_perf.tcu_seq.qwait);

@@ -350,6 +350,9 @@ VX_CFG_TCU_SEQ_LBATCH = false
 # the fp32 dequant results as AXI write bursts on a dedicated write side of stream master 0 instead of 32 B LSU
 # row stores; completion = the last write response. Requires VX_CFG_TCU_SEQ_STF and VX_CFG_TSU_ENABLE; v1: one core.
 VX_CFG_TCU_SEQ_OSTREAM = false
+# Batch-major C from the output stream (tacc.st ctl bit 13, C[dst + m*ACC_STRIDE + 4n]; DESIGN.md 3.11): adds the
+# per-slab transpose buffer. Requires VX_CFG_TCU_SEQ_OSTREAM. Off by default.
+VX_CFG_TCU_SEQ_OSTREAM_CMAJ = false
 
 [dxa]
 # Cluster-level DXA engine count, decoupled from cores/socket size.

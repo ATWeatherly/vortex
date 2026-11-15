@@ -487,9 +487,16 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // (VX_CFG_TCU_SEQ_OSTREAM); completion = the tile's last write response. Same contract as bit 10.
 `ifdef VX_CFG_TCU_SEQ_OSTREAM
     wire        sc_os    = f_rs2[11] && f_rs2[9];
-    wire        sc_cm    = f_rs2[13] && sc_os;   // batch-major C (tgemm_isa §3.3; DESIGN.md 3.11)
+    // batch-major C (ctl bit 13 with bit 11; tgemm_isa §3.3, DESIGN.md 3.11), built with VX_CFG_TCU_SEQ_OSTREAM_CMAJ
+`ifdef VX_CFG_TCU_SEQ_OSTREAM_CMAJ
+    wire        sc_cm    = f_rs2[13] && sc_os;
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[13] || sc_os,
         ("%t: *** %s tacc.st ctl bit 13 (batch-major C) needs bits 9 and 11", $time, INSTANCE_ID))
+`else
+    wire        sc_cm    = 1'b0;
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[13],
+        ("%t: *** %s tacc.st ctl bit 13 (batch-major C) needs VX_CFG_TCU_SEQ_OSTREAM_CMAJ", $time, INSTANCE_ID))
+`endif
 `else
     // without the output stream, LBATCH runs bit-11 stores through the STF unit (interim, exactness only)
     wire        sc_os    = 1'b0;
@@ -543,6 +550,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [NB-1:0]         st_pend_ev;          // tacc.st complete for its warp (output stream: at its last BRESP)
     wire                  os_cmpl_ev;          // output stream: a tacc.st's last write response
     wire [NW_WIDTH-1:0]   os_cmpl_wid;
+    wire                  os_pf_b, os_pf_w, os_pf_a;   // output-stream perf events (burst, W stall, AW stall)
+    wire [5:0]            os_pf_o;                     // ... bursts in flight
     wire [NW_WIDTH-1:0]   st_done_wid [NB];
     wire [NB-1:0]         st_tl_ev;            // one tile of a tacc.st has been read out (a_st_done)
     wire [TL_W-1:0]       st_tl_tile [NB];
@@ -2090,7 +2099,18 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     reg  [4:0]       cx_k   [2];                 // next scale request: 0..7 ws, 8 .. 8+ns xs (9+ns = all issued)
     reg  [7:0]       cx_wexp [2], cx_wgot [2];
     reg  [31:0]      cx_ws  [2][64];
-    reg  [31:0]      cx_xs  [2][128];            // 8 per slab (ostream with S slabs: 8*S)
+    // xs: 8 banks (bank = batch column % 8), entry {context, slab}: one write per bank per scale response, and all
+    // lanes read one entry {running context, slab} from every bank (LUTRAM, no 256:1 read muxes)
+    wire [4:0]       xsb_ra;
+    wire [31:0]      xsb_rd [8];
+    for (genvar q = 0; q < 8; ++q) begin : g_xsb
+        reg [31:0] mem [32];
+        always_ff @(posedge clk) begin
+            if (dq_rsp_fire && lrsp_data.mask[q] && (rsp_tag.row[4:0] >= 5'd8))
+                mem[{rsp_tag.row[7], rsp_tag.row[3:0] - 4'd8}] <= lrsp_data.data[q];
+        end
+        assign xsb_rd[q] = mem[xsb_ra];
+    end
     wire [4:0]       cx_kend [2];
     for (genvar c = 0; c < 2; ++c) begin : g_cx_kend
         assign cx_kend[c] = 5'd9 + 5'(cx_cmd[c].ns);   // ns = 0 except an ostream multi-slab tacc.st
@@ -2188,11 +2208,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // xs index of lane k at the second multiply: 2mp + k (STF) or 8s + 4mp + k (ostream)
     wire [1:0]      dq_xmp = pmp[DQ_LC+DQ_LM-1];
     wire [SL_W-1:0] dq_xs_s = ps[DQ_LC+DQ_LM-1];
+    assign xsb_ra = {dq_rc, dq_os ? dq_xs_s : SL_W'(0)};
     wire [31:0] dq_f  [4];
     wire [31:0] dq_p1 [4];
     wire [31:0] dq_p2 [4];
     for (genvar k = 0; k < 4; ++k) begin : g_dq_lane
-        wire [6:0] xi = dq_os ? 7'(32'(dq_xs_s) * 8 + 4 * 32'(dq_xmp[0]) + k) : 7'({dq_xmp, 1'(k & 1)});
+        wire [2:0] xq = dq_os ? 3'(4 * 32'(dq_xmp[0]) + k) : 3'({dq_xmp, 1'(k & 1)});   // bank = column % 8
         wire lane_on = (k < 2) || dq_os;
         wire [`FP_FLAGS_BITS-1:0] dq_ff_c, dq_ff_1, dq_ff_2;
         `UNUSED_VAR (dq_ff_c)
@@ -2222,7 +2243,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         ) mul2 (
             .clk (clk), .reset (reset), .enable (1'b1), .mask (pv[DQ_LC+DQ_LM-1] && lane_on),
             .op_type (INST_FPU_BITS'(INST_FPU_MUL)), .fmt ('0), .frm (INST_FRM_RNE),
-            .dataa (dq_p1[k]), .datab (cx_xs[dq_rc][xi]), .datac ('0),
+            .dataa (dq_p1[k]), .datab (xsb_rd[xq]), .datac ('0),
             .result (dq_p2[k]), .fflags (dq_ff_2)
         );
         `UNUSED_VAR (dq_ff_1)
@@ -2265,6 +2286,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [7:0]       cm_pm;                      // ... its word mask (n < nlim)
     wire             cm_pj;                      // ... its open-burst slot
     wire             dq_sf_push = dq_cm ? cm_push : (dq_row_done && ~dq_row_skip);
+    // the row data FIFO is a 1W1R LUTRAM (8 x 256): the source mux sits once in front of the write port
+    wire [255:0]     dq_sf_wd = dq_cm ? cm_pd
+                              : dq_os ? {dq_o[3], dq_o[2], dq_o[1], dq_o[0], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]}
+                                      : {dq_o1, dq_o0, dq_rowb[5], dq_rowb[4], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]};
+    always_ff @(posedge clk) begin
+        if (dq_sf_push) dq_sf_d[dq_sf_wp] <= dq_sf_wd;
+    end
     // output stream (ctl bit 11): rows leave the store FIFO to the burst writer instead of the LSU
     wire             os_pop;          // the burst writer takes the FIFO head this cycle
     wire             os_flushed;      // ... and has closed the tile's open bursts (1 when not streaming)
@@ -2387,9 +2415,6 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 for (integer i = 0; i < 8; ++i)
                     dq_sf_m[dq_sf_wp][i] <= dq_cm ? cm_pm[i] : ((32'(dq_os ? dq_os_s : '0) * 8 + i) < 32'(dq_cmd.mlim));
                 dq_sf_a[dq_sf_wp] <= dq_cm ? cm_pa : (dq_cmd.dst + 32'(dq_on) * dq_cmd.stride + (dq_os ? 32'(dq_os_s) * 32 : 32'd0));
-                dq_sf_d[dq_sf_wp] <= dq_cm ? cm_pd
-                                   : dq_os ? {dq_o[3], dq_o[2], dq_o[1], dq_o[0], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]}
-                                           : {dq_o1, dq_o0, dq_rowb[5], dq_rowb[4], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]};
                 dq_sf_wp <= dq_sf_wp + 3'd1;
             end
             if (dq_st_fire || os_pop) dq_sf_rp <= dq_sf_rp + 3'd1;
@@ -2398,8 +2423,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         if (dq_rsp_fire) begin
             for (integer l = 0; l < 8; ++l) begin
                 if (lrsp_data.mask[l]) begin
-                    if (rsp_tag.row[4:0] >= 5'd8) cx_xs[dq_rsp_ctx][{rsp_tag.row[3:0] - 4'd8, 3'(l)}] <= lrsp_data.data[l];
-                    else                          cx_ws[dq_rsp_ctx][{rsp_tag.row[2:0], 3'(l)}] <= lrsp_data.data[l];
+                    if (rsp_tag.row[4:0] < 5'd8)  cx_ws[dq_rsp_ctx][{rsp_tag.row[2:0], 3'(l)}] <= lrsp_data.data[l];
                 end
             end
         end
@@ -2431,14 +2455,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     end
 `endif
 
-`ifdef VX_CFG_TCU_SEQ_OSTREAM
+`ifdef VX_CFG_TCU_SEQ_OSTREAM_CMAJ
     // -----------------------------------------------------------------------------------------------------------
     // Batch-major C (tacc.st ctl bit 13, DESIGN.md 3.11): beats arrive slab-outer / bi-inner. The 4 lanes' values
     // (one weight row n, batch rows m = 4mp + k of slab s) go into a slab buffer [8 m][64 n] (two, alternating
     // slabs); a full slab (its 128 output cycles) is drained as pieces of 8 n of one batch row
     // (dst + (8s + m)*ACC_STRIDE + 32q) into the store FIFO, which the burst writer merges into one run per row.
     // -----------------------------------------------------------------------------------------------------------
-    reg  [31:0]      cmb [2][8][64];
     reg  [1:0]       cm_st [2];                  // 0 free, 1 filling, 2 full (draining)
     reg  [SL_W-1:0]  cm_sl [2];                  // the slab a buffer holds
     reg  [7:0]       cm_oc [2];                  // output cycles written (128 = the slab is complete)
@@ -2457,8 +2480,21 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire             cm_adv = cm_skip || cm_push;
     assign cm_pa = dq_cmd.dst + cm_mab * dq_cmd.stride + 32'(cm_dq) * 32;
     assign cm_pj = cm_dm[0];
+    // slab buffers: one LUTRAM per (batch row m, n % 8), entry {buffer, n / 8}: lane k writes row {mp, k} (one
+    // write per RAM per cycle); the drainer reads entry {db, q} of the 8 RAMs of row cm_dm
+    wire [31:0] cm_rd [8][8];
+    for (genvar m = 0; m < 8; ++m) begin : g_cmb_m
+        for (genvar i = 0; i < 8; ++i) begin : g_cmb_i
+            reg [31:0] mem [16];
+            wire we = cm_wr && (dq_omp[0] == 1'(m >> 2)) && (dq_on[2:0] == 3'(i));
+            always_ff @(posedge clk) begin
+                if (we) mem[{cm_ob, dq_on[5:3]}] <= dq_o[m & 3];
+            end
+            assign cm_rd[m][i] = mem[{cm_db, cm_dq}];
+        end
+    end
     for (genvar i = 0; i < 8; ++i) begin : g_cm_pd
-        assign cm_pd[i*32 +: 32] = cmb[cm_db][cm_dm][32'(cm_dq) * 8 + i];
+        assign cm_pd[i*32 +: 32] = cm_rd[cm_dm][i];
         assign cm_pm[i] = (32'(cm_dq) * 8 + i) < 32'(dq_cmd.nlim);
     end
     always_ff @(posedge clk) begin
@@ -2477,9 +2513,6 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                     if (cm_dm == 3'd7) begin cm_st[cm_db] <= 2'd0; cm_db <= ~cm_db; end
                 end
             end
-        end
-        if (cm_wr) begin
-            for (integer k = 0; k < 4; ++k) cmb[cm_ob][{dq_omp[0], 2'(k)}][dq_on] <= dq_o[k];
         end
     end
     `RUNTIME_ASSERT(~(cm_wr && (cm_st[cm_ob] != 2'd1)), ("%t: *** %s batch-major C: write to a slab buffer not filling", $time, INSTANCE_ID))
@@ -2512,9 +2545,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     reg  [OB_N-1:0]            ob_busy;            // buffer open or queued/sending
     reg  [OB_AW-1:0]           ob_base [OB_N];     // first beat address
     reg  [4:0]                 ob_nbt  [OB_N];     // beats used (1..16)
-    reg  [OB_N-1:0][OB_BTS-1:0][15:0] ob_wen;      // word strobes per beat
-    reg  [31:0]                ob_data [OB_N*OB_BTS][16];   // buffer x beat x word
+    // the words a burst writes are one contiguous range [ob_st, ob_ew) (word index from its first beat): a part
+    // whose valid words stop short (a mask tail) ends its burst, so strobes never need a per-word bitmap
+    reg  [3:0]                 ob_st   [OB_N];     // first written word (in the first beat)
+    reg  [8:0]                 ob_ew   [OB_N];     // one past the last written word
     reg  [1:0]                 ob_ov;              // open slot valid (slot = weight-row half)
+    reg  [1:0]                 ob_cont;            // ... and its last part was complete (it may be extended)
     reg  [OB_W-1:0]            ob_ob [2];          // open slot -> buffer
     reg  [31:0]                ob_end [2];         // byte address after the slot's last row
 
@@ -2537,13 +2573,24 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [3:0]   oh_cnt  = (oh_w2pg < 13'(oh_rem)) ? 4'(oh_w2pg) : oh_rem;
     wire         oh_final = ((oh_skip + oh_cnt) == 4'd8);
     wire [31:0]  oh_e    = oh_a + 32'(oh_cnt) * 4;
+    // valid words of the piece: a prefix (mask = word < limit); the part's valid words oh_skip .. oh_vend-1
+    logic [3:0]  oh_vlen;
+    always_comb begin
+        oh_vlen = 4'd0;
+        for (integer i = 0; i < 8; ++i) if (dq_sf_m[dq_sf_rp][i]) oh_vlen = 4'(i + 1);
+    end
+    wire [3:0]   oh_vend  = (oh_vlen < (oh_skip + oh_cnt)) ? oh_vlen : (oh_skip + oh_cnt);
+    wire         oh_pval  = (oh_vend > oh_skip);                     // the part writes something
+    wire         oh_pfull = (oh_vend == (oh_skip + oh_cnt));         // ... all of its words
+    wire [31:0]  oh_ve    = oh_a + 32'(oh_vend - oh_skip) * 4;       // byte after the part's last valid word
     wire [3:0]   oh_w    = oh_a[5:2];              // word offset of the part inside its first beat
     wire         oh_v    = dq_run && (dq_sf_cnt != 4'd0) && dq_cmd.os;
     // extension test against the slot's open burst
     wire [OB_W-1:0] oh_ob   = ob_ob[oh_j];
     wire [31:0]  oh_base_b  = 32'(ob_base[oh_ob]) << 6;
-    wire [31:0]  oh_lastb   = (oh_e - 32'd1) >> 6;           // beat address of the row's last byte
-    wire         oh_ext     = ob_ov[oh_j] && (ob_end[oh_j] == oh_a)
+    wire [31:0]  oh_lastb   = (oh_e - 32'd1) >> 6;           // beat address of the part's last byte
+    wire [31:0]  oh_vlastb  = (oh_ve - 32'd1) >> 6;          // ... of its last valid byte
+    wire         oh_ext     = ob_ov[oh_j] && ob_cont[oh_j] && (ob_end[oh_j] == oh_a)
                            && ((oh_lastb - 32'(ob_base[oh_ob])) < 32'(OB_BTS))
                            && (((oh_e - 32'd1) >> 12) == (oh_base_b >> 12));
     // a free buffer for a new burst
@@ -2560,10 +2607,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire tile_rows_in = dq_run && dq_cmd.os && (dq_retired == dq_npieces);
     wire fl_close0    = tile_rows_in && ob_ov[0] && ~oq_full;
     wire fl_close1    = tile_rows_in && ~ob_ov[0] && ob_ov[1] && ~oq_full;
-    wire   os_place   = oh_v && ~tile_rows_in && (oh_ext || oh_new);
+    // a part without valid words is consumed without touching any burst
+    wire   os_place   = oh_v && ~tile_rows_in && (~oh_pval || oh_ext || oh_new);
+    wire   os_wr      = os_place && oh_pval;
     assign os_pop     = os_place && oh_final;
     assign os_flushed = ~(dq_run && dq_cmd.os) || ~(|ob_ov);
-    wire   close_new  = os_place && ~oh_ext && ob_ov[oh_j];    // the part closes its slot's burst
+    wire   close_new  = os_wr && ~oh_ext && ob_ov[oh_j];       // the part closes its slot's burst
     wire   oq_push    = close_new || fl_close0 || fl_close1;
     wire [OB_W-1:0] oq_push_buf  = close_new ? ob_ob[oh_j] : (fl_close0 ? ob_ob[0] : ob_ob[1]);
     // the flush that empties the last open slot carries the tile's completion
@@ -2581,10 +2630,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [5:0]     os_rd_row  = 6'(32'(os_hb) * OB_BTS + 32'(os_bt));
     logic [511:0]  os_wdata;
     logic [63:0]   os_wstrb;
+    wire [31:0]    ob_rd [16];
     always_comb begin
         for (integer w = 0; w < 16; ++w) begin
-            os_wdata[w*32 +: 32] = ob_data[os_rd_row][w];
-            os_wstrb[w*4 +: 4]   = {4{ob_wen[os_hb][os_bt[3:0]][w]}};
+            automatic logic [8:0] wi = {1'b0, os_bt[3:0], 4'(w)};
+            os_wdata[w*32 +: 32] = ob_rd[w];
+            os_wstrb[w*4 +: 4]   = {4{(wi >= 9'(ob_st[os_hb])) && (wi < ob_ew[os_hb])}};
         end
     end
     wire           os_w_last = (os_bt == ob_nbt[os_hb] - 5'd1);
@@ -2598,6 +2649,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // B FIFO: {last, wid} per burst in flight (AW accepted .. B), in order
     wire           ob_b_full;
     wire           ob_b_empty;
+    wire [5:0]     ob_b_size;
     wire           ob_b_last;
     wire [NW_WIDTH-1:0] ob_b_wid;
     VX_fifo_queue #(
@@ -2614,9 +2666,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         .full    (ob_b_full),
         `UNUSED_PIN (alm_empty),
         `UNUSED_PIN (alm_full),
-        `UNUSED_PIN (size)
+        .size    (ob_b_size)
     );
     assign owr_bus_if.rsp_ready = 1'b1;
+    assign os_pf_b = os_aw_fire;
+    assign os_pf_o = 6'(ob_b_size);
+    assign os_pf_w = owr_bus_if.dat_valid && ~owr_bus_if.dat_ready;
+    assign os_pf_a = owr_bus_if.req_valid && ~owr_bus_if.req_ready;
     assign os_cmpl_ev  = owr_bus_if.rsp_valid && ob_b_last;
     assign os_cmpl_wid = ob_b_wid;
     `RUNTIME_ASSERT(~(owr_bus_if.rsp_valid && ob_b_empty), ("%t: *** %s output stream: unexpected write response", $time, INSTANCE_ID))
@@ -2643,23 +2699,18 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             if (fl_close0) ob_ov[0] <= 1'b0;
             if (fl_close1) ob_ov[1] <= 1'b0;
             // place a row (part)
-            if (os_place) begin
+            if (os_wr) begin
                 if (~oh_ext) begin
                     ob_busy[ob_free_i] <= 1'b1;
                     ob_base[ob_free_i] <= OB_AW'(oh_a >> 6);
-                    ob_wen[ob_free_i]  <= '0;
+                    ob_st[ob_free_i]   <= oh_w;
                     ob_ov[oh_j] <= 1'b1;
                     ob_ob[oh_j] <= ob_free_i;
                 end
-                ob_end[oh_j] <= oh_e;
-                ob_nbt[ow_buf] <= 5'(oh_lastb - 32'(ow_base)) + 5'd1;
-                for (integer i = 0; i < 8; ++i) begin
-                    if ((4'(i) >= oh_skip) && (4'(i) < oh_skip + oh_cnt) && dq_sf_m[dq_sf_rp][i]) begin
-                        automatic logic [4:0] wp = 5'(oh_w) + 5'(4'(i) - oh_skip);
-                        automatic logic [3:0] bt = ow_b0 + 4'(wp[4]);
-                        ob_wen[ow_buf][bt][wp[3:0]] <= 1'b1;
-                    end
-                end
+                ob_end[oh_j]  <= oh_e;
+                ob_cont[oh_j] <= oh_pfull;
+                ob_nbt[ow_buf] <= 5'(oh_vlastb - 32'(ow_base)) + 5'd1;
+                ob_ew[ow_buf]  <= 9'((oh_ve - (32'(ow_base) << 6)) >> 2);
             end
             // send
             if (os_aw_fire) begin os_snd <= 1'b1; os_bt <= '0; end
@@ -2671,16 +2722,19 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             end
             oq_cnt <= oq_cnt + (OB_W+1)'(oq_push) - (OB_W+1)'(os_sent);
         end
-        // buffer data (no reset)
-        if (os_place) begin
-            for (integer i = 0; i < 8; ++i) begin
-                if ((4'(i) >= oh_skip) && (4'(i) < oh_skip + oh_cnt)) begin
-                    automatic logic [4:0] wp = 5'(oh_w) + 5'(4'(i) - oh_skip);
-                    automatic logic [3:0] bt = ow_b0 + 4'(wp[4]);
-                    ob_data[32'(ow_buf) * OB_BTS + 32'(bt)][wp[3:0]] <= oh_d[i*32 +: 32];
-                end
-            end
+    end
+    // burst data: one LUTRAM per word column c (64 entries = 4 buffers x 16 beats). Part position p = (c - oh_w)
+    // mod 16 carries row word oh_skip + p, into beat ow_b0 (+1 if the part wrapped past column 15).
+    for (genvar c = 0; c < 16; ++c) begin : g_obc
+        reg  [31:0] mem [OB_N*OB_BTS];
+        wire [3:0]  pc = 4'(c) - oh_w;
+        wire [2:0]  wi = 3'(oh_skip + pc);
+        wire        we = os_wr && (pc < oh_cnt);
+        wire [3:0]  bt = ow_b0 + 4'((c < 32'(oh_w)) ? 1 : 0);
+        always_ff @(posedge clk) begin
+            if (we) mem[{ow_buf, bt}] <= oh_d[wi*32 +: 32];
         end
+        assign ob_rd[c] = mem[os_rd_row];
     end
     // a row never needs the buffer that is being sent (sent buffers are never open), and a new burst opened in
     // the cycle its slot closes takes a different (free) buffer
@@ -2697,10 +2751,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         end
     end
 `endif
-    `RUNTIME_ASSERT(~(os_place && ~oh_ext && ~ob_free_v), ("%t: *** %s output stream: no free buffer", $time, INSTANCE_ID))
+    `RUNTIME_ASSERT(~(os_wr && ~oh_ext && ~ob_free_v), ("%t: *** %s output stream: no free buffer", $time, INSTANCE_ID))
     `RUNTIME_ASSERT(~(oq_push && oq_full), ("%t: *** %s output stream: send queue overflow", $time, INSTANCE_ID))
     `RUNTIME_ASSERT(~(dq_run && dq_cmd.os && (dq_cmd.dst[1:0] != 2'd0)), ("%t: *** %s output stream: dst not 4 B aligned", $time, INSTANCE_ID))
 `else
+    assign os_pf_b = 1'b0; assign os_pf_o = '0; assign os_pf_w = 1'b0; assign os_pf_a = 1'b0;
     assign os_pop      = 1'b0;
     assign os_flushed  = 1'b1;
     assign os_cmpl_ev  = 1'b0;
@@ -2720,6 +2775,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `else
     assign os_cmpl_ev  = 1'b0;
     assign os_cmpl_wid = '0;
+    assign os_pf_b = 1'b0; assign os_pf_o = '0; assign os_pf_w = 1'b0; assign os_pf_a = 1'b0;
     assign dqr_valid = 1'b0;
     assign dqr_req   = '0;
     assign dqs_done  = '0;
@@ -2803,6 +2859,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     localparam PB = `CLOG2(NB + 1);
     reg [PB-1:0] pi_mac, pi_exec, pi_wx, pi_ww, pi_wa, pi_lw, pi_early, pi_st, pi_xld, pi_tw, pi_gemm, pi_ldw, pi_stc;
     reg          pi_ldx, pi_ldws, pi_fb;
+    reg          pi_osb, pi_osw, pi_osa;
+    reg  [5:0]   pi_oso;
     reg [PB-1:0] pi_qw, pi_wxe, pi_wwe;
     tcu_seq_perf_t sp;
     always_ff @(posedge clk) begin
@@ -2822,6 +2880,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         pi_ldx   <= ldx_done_ev;
         pi_ldws  <= lws_done_ev;
         pi_fb    <= fvalid && ~f_can;
+        pi_osb   <= os_pf_b;
+        pi_oso   <= os_pf_o;
+        pi_osw   <= os_pf_w;
+        pi_osa   <= os_pf_a;
         pi_qw    <= PB'($countones(acb_qwait));
         pi_wxe   <= PB'($countones(perf_blk_wx & ~acb_exec));
         pi_wwe   <= PB'($countones(perf_blk_ww & ~acb_exec));
@@ -2847,6 +2909,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             sp.qwait     <= sp.qwait     + PERF_CTR_BITS'(pi_qw);
             sp.wait_x_exp <= sp.wait_x_exp + PERF_CTR_BITS'(pi_wxe);
             sp.wait_w_exp <= sp.wait_w_exp + PERF_CTR_BITS'(pi_wwe);
+            sp.os_bursts  <= sp.os_bursts  + PERF_CTR_BITS'(pi_osb);
+            sp.os_outst   <= sp.os_outst   + PERF_CTR_BITS'(pi_oso);
+            sp.os_wstall  <= sp.os_wstall  + PERF_CTR_BITS'(pi_osw);
+            sp.os_awstall <= sp.os_awstall + PERF_CTR_BITS'(pi_osa);
         end
     end
     assign seq_perf = sp;

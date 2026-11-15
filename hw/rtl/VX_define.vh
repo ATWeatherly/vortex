@@ -153,6 +153,12 @@
 `else
     `define TCU_LMEM_PORT_ENABLED 0
 `endif
+// Batch-major C for the output stream (tacc.st ctl bit 13): VX_CFG_TCU_SEQ_OSTREAM_CMAJ needs VX_CFG_TCU_SEQ_OSTREAM.
+`ifdef VX_CFG_TCU_SEQ_OSTREAM_CMAJ
+    `ifndef VX_CFG_TCU_SEQ_OSTREAM
+        `error "VX_CFG_TCU_SEQ_OSTREAM_CMAJ requires VX_CFG_TCU_SEQ_OSTREAM"
+    `endif
+`endif
 // Output write stream (VX_CFG_TCU_SEQ_OSTREAM): needs the fp32 dequant unit and the stream masters.
 `ifdef VX_CFG_TCU_SEQ_OSTREAM
     `ifndef VX_CFG_TCU_SEQ_STF
