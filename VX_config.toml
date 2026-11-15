@@ -81,6 +81,12 @@ VX_CFG_PLATFORM_MEMORY_NUM_BANKS = 2
 VX_CFG_PLATFORM_MEMORY_ADDR_WIDTH = "expr: 48 if $VX_CFG_XLEN_64 else 32"
 VX_CFG_PLATFORM_MEMORY_DATA_SIZE = 64
 VX_CFG_PLATFORM_MEMORY_INTERLEAVE = 1
+# AXI master (VX_mem_to_axi, xrt / opae AFUs only; rtlsim / simx never build it): issued-but-unacknowledged
+# writes / reads tracked per memory bank for the RAW / WAR ordering guards. A bank holds at most this many writes
+# (reads) in flight, so per-bank throughput <= depth / round trip. U50 merged single-port interface: the port
+# accepts ~16 (xrt_tgen RESULTS.md), so 16 there; 8 keeps the 32-bank (un-merged) build routable. Power of 2.
+VX_CFG_AXI_WRITE_TRACK_DEPTH = 8
+VX_CFG_AXI_READ_TRACK_DEPTH = 8
 # Alveo U50: one HBM2 stack, 32 pseudo-channels, 316 GB/s (data sheet). 460 GB/s is the two-stack
 # U280 / U55C figure. Measured on the U50 (hw/syn/xilinx/xrt_tgen/RESULTS.md, branch rtl30/memport-32m): one
 # master per pseudo-channel, 256 B bursts, 16 outstanding (the platform's per-port cap) -> 10.7 GB/s reads /

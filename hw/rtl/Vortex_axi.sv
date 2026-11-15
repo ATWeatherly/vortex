@@ -294,7 +294,9 @@ module Vortex_axi import VX_gpu_pkg::*; #(
         .NUM_BANKS_OUT  (AXI_NUM_BANKS),
         .INTERLEAVE     (`VX_CFG_PLATFORM_MEMORY_INTERLEAVE),
         .REQ_OUT_BUF    ((VX_MEM_PORTS > 1) ? 2 : 0),
-        .RSP_OUT_BUF    ((VX_MEM_PORTS > 1 || AXI_NUM_BANKS > 1) ? 2 : 0)
+        .RSP_OUT_BUF    ((VX_MEM_PORTS > 1 || AXI_NUM_BANKS > 1) ? 2 : 0),
+        .WRITE_TRACK_DEPTH (`VX_CFG_AXI_WRITE_TRACK_DEPTH),
+        .READ_TRACK_DEPTH  (`VX_CFG_AXI_READ_TRACK_DEPTH)
     ) axi_adapter (
         .clk            (clk),
         .reset          (reset),
