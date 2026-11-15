@@ -60,6 +60,9 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
 `endif
 `endif
 `endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    VX_owr_bus_if.master    owr_bus_if [1],   // output write stream (TCU sequencer fp32 results)
+`endif
 
 `ifdef VX_CFG_EXT_TEX_ENABLE
     VX_tex_bus_if.master    tex_bus_if,
@@ -360,6 +363,9 @@ module VX_core import VX_gpu_pkg::*, VX_tlb_pkg::*; #(
         .wl_done_valid  (wl_done_valid),
         .wl_done        (wl_done),
     `endif
+    `endif
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        .owr_bus_if     (owr_bus_if),
     `endif
 
         .dispatch_if    (dispatch_if),

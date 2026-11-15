@@ -30,6 +30,8 @@
 
 
 #include <cstdlib>
+#include <string>
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <iomanip>
@@ -81,6 +83,7 @@ static uint32_t g_mem_bank_addr_width = (VX_CFG_PLATFORM_MEMORY_ADDR_WIDTH - log
 #define TSU_NUM_SOCKETS ((VX_CFG_NUM_CORES / VX_CFG_SOCKET_SIZE) > 0 ? (VX_CFG_NUM_CORES / VX_CFG_SOCKET_SIZE) : 1)
 #define TSU_STR_PORTS (VX_CFG_NUM_TSU_CORES * VX_CFG_TSU_MASTERS_PER_WORKER * TSU_NUM_SOCKETS * VX_CFG_NUM_CLUSTERS)
 #define TSU_BEAT_SIZE VX_CFG_PLATFORM_MEMORY_DATA_SIZE
+#define VX_OWR_BEAT_BYTES VX_CFG_PLATFORM_MEMORY_DATA_SIZE
 #endif
 
 static uint64_t timestamp = 0;
@@ -129,6 +132,33 @@ public:
     // create device instance
     device_ = new Vrtlsim_shim(context_);
 
+    // VORTEX_MEM_PROFILE=u50 (opt-in): the U50 AXI boundary as built (VX_mem_to_axi on the merged single port:
+    // 8-entry write tracker held to BRESP, 8-entry read tracker, RAW + WAR same-line stalls, one port shared by
+    // all banks, separate read / write-response latency, per-port byte rate) and the stream masters (16
+    // outstanding, latency, per-port rate). Individual VORTEX_MEM_* / VORTEX_STR_* variables override the preset.
+    // Latencies here are in the unit of VORTEX_MEM_PIPE_LATENCY (simulation ticks = half cycles).
+    if (const char* e = std::getenv("VORTEX_MEM_PROFILE")) {
+      if (std::string(e) == "u50") {
+        throttle_max_wr_ = 8; throttle_max_rd_ = 8; throttle_raw_ = true; throttle_war_ = true; throttle_shared_ = true;
+        throttle_lat_ = 2 * 70; throttle_wr_lat_ = 2 * 110; port_bpc_ = 52.0;   // calibrated: u50p6b 4096x64 N=128 cached STF
+      #ifdef VX_CFG_TSU_ENABLE
+        str_max_rd_ = 16; str_lat_prof_ = 2 * 860; str_bpc_ = 52.0; str_max_wr_ = 16; str_wr_lat_ = 2 * 160;
+      #endif
+      } else {
+        printf("[sim] unknown VORTEX_MEM_PROFILE=%s (known: u50)\n", e);
+        std::abort();
+      }
+      mem_profile_ = e;
+    }
+    if (const char* e = std::getenv("VORTEX_MEM_WAR_STALL")) throttle_war_ = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("VORTEX_MEM_SHARED")) throttle_shared_ = (std::atoi(e) != 0);
+    if (const char* e = std::getenv("VORTEX_MEM_WR_LATENCY")) throttle_wr_lat_ = std::atoll(e);
+    if (const char* e = std::getenv("VORTEX_MEM_PORT_BPC")) port_bpc_ = std::atof(e);
+  #ifdef VX_CFG_TSU_ENABLE
+    if (const char* e = std::getenv("VORTEX_STR_BPC")) str_bpc_ = std::atof(e);
+    if (const char* e = std::getenv("VORTEX_STR_MAX_WR")) str_max_wr_ = std::atoi(e);
+    if (const char* e = std::getenv("VORTEX_STR_WR_LATENCY")) str_wr_lat_ = 2 * std::atoll(e);
+  #endif
     if (const char* e = std::getenv("VORTEX_MEM_MAX_WR")) throttle_max_wr_ = std::atoi(e);
     if (const char* e = std::getenv("VORTEX_MEM_MAX_RD")) throttle_max_rd_ = std::atoi(e);
     if (const char* e = std::getenv("VORTEX_MEM_RAW_STALL")) throttle_raw_ = (std::atoi(e) != 0);
@@ -140,12 +170,14 @@ public:
     // (default: the main-memory floor, i.e. VORTEX_MEM_PIPE_LATENCY/2 if set,
     // else 30 cycles ~ the rtlsim DRAM model), then one beat per cycle.
     if (const char* e = std::getenv("VORTEX_STR_MAX_RD")) str_max_rd_ = std::atoi(e);
-    str_lat_ticks_ = (throttle_lat_ ? throttle_lat_ : 60);
+    str_lat_ticks_ = str_lat_prof_ ? str_lat_prof_ : (throttle_lat_ ? throttle_lat_ : 60);
     if (const char* e = std::getenv("VORTEX_STR_LATENCY")) str_lat_ticks_ = 2 * std::atoll(e);
-    printf("[sim] stream ports: %d, max_rd=%u, latency=%lu cycles\n", TSU_STR_PORTS, str_max_rd_, (unsigned long)(str_lat_ticks_ / 2));
+    printf("[sim] stream ports: %d, max_rd=%u, latency=%lu cycles, rate %.1f B/cycle\n", TSU_STR_PORTS, str_max_rd_, (unsigned long)(str_lat_ticks_ / 2), str_bpc_);
   #endif
     if (throttle_on()) {
-      printf("[sim] AXI throttle: max_wr=%u max_rd=%u raw_stall=%d pipe_latency=%lu coupled=%d\n", throttle_max_wr_, throttle_max_rd_, (int)throttle_raw_, (unsigned long)throttle_lat_, (int)throttle_coupled_);
+      printf("[sim] AXI throttle%s%s: max_wr=%u max_rd=%u raw_stall=%d war_stall=%d shared=%d pipe_latency=%lu wr_latency=%lu port_bpc=%.1f coupled=%d\n",
+             mem_profile_.empty() ? "" : " profile ", mem_profile_.c_str(), throttle_max_wr_, throttle_max_rd_, (int)throttle_raw_, (int)throttle_war_,
+             (int)throttle_shared_, (unsigned long)throttle_lat_, (unsigned long)wr_lat(), port_bpc_, (int)throttle_coupled_);
     }
 
   #ifdef VCD_OUTPUT
@@ -320,6 +352,12 @@ private:
       device_->str_req_ready[p] = 1;
     }
   #endif
+  #ifdef VX_CFG_TCU_SEQ_OSTREAM
+    device_->owr_req_ready = 1;
+    device_->owr_dat_ready = 1;
+    device_->owr_rsp_valid = 0;
+    owr_reqs_.clear(); owr_rsps_.clear();
+  #endif
   }
 
   void tick() {
@@ -330,6 +368,9 @@ private:
   #ifdef VX_CFG_TSU_ENABLE
     this->str_bus_eval(0);
   #endif
+  #ifdef VX_CFG_TCU_SEQ_OSTREAM
+    this->owr_bus_eval(0);
+  #endif
 
     device_->clk = 1;
     this->eval();
@@ -337,6 +378,9 @@ private:
     this->mem_bus_eval(1);
   #ifdef VX_CFG_TSU_ENABLE
     this->str_bus_eval(1);
+  #endif
+  #ifdef VX_CFG_TCU_SEQ_OSTREAM
+    this->owr_bus_eval(1);
   #endif
 
     dram_sim_.tick();
@@ -375,6 +419,12 @@ private:
   }
 
   void mem_bus_reset() {
+  #ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // no write response may reach the device before (or while) it leaves reset
+    device_->owr_rsp_valid = 0;
+    device_->owr_req_ready = 0;
+    device_->owr_dat_ready = 0;
+  #endif
     for (int b = 0; b < VX_CFG_PLATFORM_MEMORY_NUM_BANKS; ++b) {
       device_->mem_req_ready[b] = 0;
       device_->mem_rsp_valid[b] = 0;
@@ -409,10 +459,12 @@ private:
           q.pop_front();
         }
       }
-      // present the next beat
-      if (!device_->str_rsp_valid[p] && !q.empty()) {
+      // present the next beat (VORTEX_STR_BPC: at most that many bytes per cycle per port)
+      if (str_bpc_ > 0) str_tokens_[p] = std::min(str_tokens_[p] + str_bpc_, double(TSU_BEAT_SIZE) + str_bpc_);
+      if (!device_->str_rsp_valid[p] && !q.empty() && (str_bpc_ <= 0 || str_tokens_[p] >= double(TSU_BEAT_SIZE))) {
         auto& r = q.front();
         if (timestamp >= r.t_ready) {
+          if (str_bpc_ > 0) str_tokens_[p] -= double(TSU_BEAT_SIZE);
           uint64_t baddr = r.byte_addr + uint64_t(r.next_beat) * TSU_BEAT_SIZE;
           ram_->read(VDataCast<void*, TSU_BEAT_SIZE>::get(device_->str_rsp_data[p]), baddr, TSU_BEAT_SIZE);
           device_->str_rsp_beat[p] = r.next_beat;
@@ -442,6 +494,76 @@ private:
   }
 #endif
 
+#ifdef VX_CFG_TCU_SEQ_OSTREAM
+  // Write side of stream master 0 (output stream): at most str_max_wr_ bursts outstanding (AW accepted .. B
+  // delivered), W beats accepted one per cycle (VORTEX_STR_BPC rate cap shared with nothing else) and written to
+  // RAM under their strobes, B for a burst str_wr_lat_ ticks after its last beat, in order (single AXI ID).
+  void owr_bus_eval(bool clk) {
+    if (!clk) {
+      // the RTL's outputs as they stand before the rising edge: what that edge's handshakes transfer
+      owr_rsp_ready_ = device_->owr_rsp_ready;
+      owr_req_v_ = device_->owr_req_valid;
+      owr_req_a_ = uint64_t(device_->owr_req_addr);
+      owr_req_l_ = uint32_t(device_->owr_req_len);
+      owr_dat_v_ = device_->owr_dat_valid;
+      memcpy(owr_dat_d_.data(), VDataCast<uint8_t*, VX_OWR_BEAT_BYTES>::get(device_->owr_dat_data), VX_OWR_BEAT_BYTES);
+      owr_dat_s_ = uint64_t(device_->owr_dat_strb);
+      owr_dat_l_ = device_->owr_dat_last;
+      return;
+    }
+    // retire the presented response
+    if (device_->owr_rsp_valid && owr_rsp_ready_) {
+      device_->owr_rsp_valid = 0;
+      owr_rsps_.pop_front();
+      ++owr_bursts_;
+    }
+    if (!device_->owr_rsp_valid && !owr_rsps_.empty() && timestamp >= owr_rsps_.front()) {
+      device_->owr_rsp_valid = 1;
+    }
+    // data beat
+    if (owr_dat_v_ && device_->owr_dat_ready) {
+      if (owr_reqs_.empty()) { printf("[sim] *** output stream: W beat without a burst\n"); std::abort(); }
+      auto& r = owr_reqs_.front();
+      const uint8_t* d = owr_dat_d_.data();
+      uint64_t strb = owr_dat_s_;
+      uint64_t a = r.byte_addr + uint64_t(r.beat) * VX_OWR_BEAT_BYTES;
+      for (int i = 0; i < VX_OWR_BEAT_BYTES; ++i) if ((strb >> i) & 1) (*ram_)[a + i] = d[i];
+      bool last = owr_dat_l_;
+      if (last != (r.beat == r.len)) { printf("[sim] *** output stream: WLAST mismatch (beat %u of %u)\n", r.beat, r.len); std::abort(); }
+      ++r.beat;
+      if (last) { owr_rsps_.push_back(timestamp + str_wr_lat_); owr_reqs_.pop_front(); }
+    }
+    // address
+    if (owr_req_v_ && device_->owr_req_ready) {
+      owr_req_t r;
+      r.byte_addr = owr_req_a_ * VX_OWR_BEAT_BYTES;
+      r.len = owr_req_l_;
+      r.beat = 0;
+      if (((r.byte_addr) >> 12) != ((r.byte_addr + uint64_t(r.len + 1) * VX_OWR_BEAT_BYTES - 1) >> 12)) {
+        printf("[sim] *** output stream: burst 0x%lx + %u beats crosses a 4 KB boundary\n", (unsigned long)r.byte_addr, r.len + 1);
+        std::abort();
+      }
+      owr_reqs_.push_back(r);
+    }
+    // W is accepted only for an announced burst; the rate cap applies to W beats
+    if (str_bpc_ > 0) owr_tokens_ = std::min(owr_tokens_ + str_bpc_, double(VX_OWR_BEAT_BYTES) + str_bpc_);
+    bool w_ok = !owr_reqs_.empty() && (str_bpc_ <= 0 || owr_tokens_ >= double(VX_OWR_BEAT_BYTES));
+    if (w_ok && str_bpc_ > 0 && owr_dat_v_) owr_tokens_ -= double(VX_OWR_BEAT_BYTES);
+    device_->owr_dat_ready = w_ok;
+    device_->owr_req_ready = (str_max_wr_ == 0) || ((owr_reqs_.size() + owr_rsps_.size()) < str_max_wr_);
+  }
+  typedef struct { uint64_t byte_addr; uint32_t len; uint32_t beat; } owr_req_t;
+  std::deque<owr_req_t> owr_reqs_;
+  std::deque<uint64_t>  owr_rsps_;
+  bool     owr_rsp_ready_ = false;
+  bool     owr_req_v_ = false, owr_dat_v_ = false, owr_dat_l_ = false;
+  uint64_t owr_req_a_ = 0, owr_dat_s_ = 0;
+  uint32_t owr_req_l_ = 0;
+  std::array<uint8_t, VX_OWR_BEAT_BYTES> owr_dat_d_ = {};
+  double   owr_tokens_    = 0;
+  uint64_t owr_bursts_    = 0;
+#endif
+
   void mem_bus_eval(bool clk) {
     if (!clk) {
       for (int b = 0; b < VX_CFG_PLATFORM_MEMORY_NUM_BANKS; ++b) {
@@ -450,6 +572,9 @@ private:
       return;
     }
 
+    if (port_bpc_ > 0) {   // refill: at most one beat of burst credit (a port never banks idle cycles)
+      port_tokens_ = std::min(port_tokens_ + port_bpc_, double(VX_CFG_PLATFORM_MEMORY_DATA_SIZE) + port_bpc_);
+    }
     for (int b = 0; b < VX_CFG_PLATFORM_MEMORY_NUM_BANKS; ++b) {
       // process memory responses
       if (device_->mem_rsp_valid[b] && mem_rd_rsp_ready_[b]) {
@@ -509,6 +634,7 @@ private:
       #else
         uint64_t byte_addr = (uint64_t(device_->mem_req_addr[b]) + (b << g_mem_bank_addr_width)) * VX_CFG_PLATFORM_MEMORY_DATA_SIZE;
       #endif
+        if (port_bpc_ > 0) port_tokens_ -= double(VX_CFG_PLATFORM_MEMORY_DATA_SIZE);
         // check read/write
         if (device_->mem_req_rw[b]) {
           auto byteen = device_->mem_req_byteen[b];
@@ -569,13 +695,21 @@ private:
         #else
           uint64_t nxt_addr = (uint64_t(device_->mem_req_addr[b]) + (b << g_mem_bank_addr_width)) * VX_CFG_PLATFORM_MEMORY_DATA_SIZE;
         #endif
-          if (rw && throttle_max_wr_ && n_pending_wr_[b] >= throttle_max_wr_) rdy = false;
-          if (!rw && throttle_max_rd_ && n_pending_rd_[b] >= throttle_max_rd_) rdy = false;
+          if (rw && throttle_max_wr_ && n_wr(b) >= throttle_max_wr_) rdy = false;
+          if (!rw && throttle_max_rd_ && n_rd(b) >= throttle_max_rd_) rdy = false;
           if (!rw && throttle_raw_) {
             for (auto r : pending_mem_reqs_[b]) {
               if (r->write && r->addr == nxt_addr) { rdy = false; break; }
             }
           }
+          // WAR: a write is not started while a read of the same line is outstanding (VX_mem_to_axi rtrack)
+          if (rw && throttle_war_) {
+            for (auto r : pending_mem_reqs_[b]) {
+              if (!r->write && r->addr == nxt_addr) { rdy = false; break; }
+            }
+          }
+          // per-port byte rate (R + W share the port): a request needs a full beat of credit
+          if (port_bpc_ > 0 && port_tokens_ < double(VX_CFG_PLATFORM_MEMORY_DATA_SIZE)) rdy = false;
         }
         device_->mem_req_ready[b] = rdy;
       }
@@ -627,8 +761,23 @@ private:
   //   VORTEX_MEM_COUPLED=1    writes retire only in order behind read responses (a DRAM
   //                           controller that cannot make progress while read data is refused)
   bool     throttle_coupled_ = false;
-  bool throttle_on() const { return throttle_max_wr_ || throttle_max_rd_ || throttle_raw_ || throttle_lat_; }
-  bool req_done(const mem_req_t* r) const { return r->ready && (timestamp - r->t_issue) >= throttle_lat_; }
+  bool     throttle_war_    = false;   // VORTEX_MEM_WAR_STALL=1: a write waits for an outstanding read of its line
+  bool     throttle_shared_ = false;   // VORTEX_MEM_SHARED=1: the trackers count all banks (one merged AXI port)
+  int64_t  throttle_wr_lat_ = -1;      // VORTEX_MEM_WR_LATENCY: write -> BRESP (ticks); -1 = VORTEX_MEM_PIPE_LATENCY
+  double   port_bpc_        = 0;       // VORTEX_MEM_PORT_BPC: bytes per cycle the port accepts (0 = unlimited)
+  double   port_tokens_     = 0;
+  std::string mem_profile_;
+  uint64_t wr_lat() const { return throttle_wr_lat_ < 0 ? throttle_lat_ : uint64_t(throttle_wr_lat_); }
+  uint32_t n_wr(int b) const {
+    if (!throttle_shared_) return n_pending_wr_[b];
+    uint32_t n = 0; for (int i = 0; i < VX_CFG_PLATFORM_MEMORY_NUM_BANKS; ++i) n += n_pending_wr_[i]; return n;
+  }
+  uint32_t n_rd(int b) const {
+    if (!throttle_shared_) return n_pending_rd_[b];
+    uint32_t n = 0; for (int i = 0; i < VX_CFG_PLATFORM_MEMORY_NUM_BANKS; ++i) n += n_pending_rd_[i]; return n;
+  }
+  bool throttle_on() const { return throttle_max_wr_ || throttle_max_rd_ || throttle_raw_ || throttle_lat_ || throttle_war_ || throttle_wr_lat_ >= 0 || port_bpc_ > 0; }
+  bool req_done(const mem_req_t* r) const { return r->ready && (timestamp - r->t_issue) >= (r->write ? wr_lat() : throttle_lat_); }
 
   std::array<bool, VX_CFG_PLATFORM_MEMORY_NUM_BANKS> mem_rd_rsp_ready_;
 
@@ -644,6 +793,11 @@ private:
   std::array<bool, TSU_STR_PORTS> str_rsp_ready_ = {};
   uint32_t str_max_rd_    = 16;
   uint64_t str_lat_ticks_ = 60;
+  uint64_t str_lat_prof_  = 0;         // profile stream latency (ticks), 0 = default rule
+  double   str_bpc_       = 0;         // VORTEX_STR_BPC: bytes per cycle per stream port (0 = one beat per cycle)
+  double   str_tokens_[TSU_STR_PORTS] = {};
+  uint32_t str_max_wr_    = 16;        // write side (output stream), see str_wr_*
+  uint64_t str_wr_lat_    = 60;
   uint64_t str_bursts_    = 0;
 #endif
 

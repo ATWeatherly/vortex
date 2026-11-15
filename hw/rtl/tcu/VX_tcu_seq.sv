@@ -81,6 +81,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     input  VX_dxa_pkg::dxa_wland_done_t wl_done,
 `endif
 
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // output write stream (tacc.st fp + ctl bit 11)
+    VX_owr_bus_if.master            owr_bus_if,
+`endif
+
     // slot loads (LSU client port)
     VX_lsu_sched_if.master          mem_if,
 
@@ -268,6 +273,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         logic [GEN_W-1:0]      cap;
         logic                  fp;        // tacc.st fp32 dequant to global (VX_CFG_TCU_SEQ_STF)
         logic                  nc;        // fp store bypasses the L1 data cache (ctl bit 10)
+        logic                  os;        // fp results leave through the output write stream (ctl bit 11)
         logic [31:0]           wsp;       // &ws[n0]: 64 per-weight-row fp32 scales
         logic [31:0]           xsp;       // &xs[m0]: 8 per-batch-column fp32 scales
         logic [6:0]            nlim;      // valid weight rows 1..64
@@ -382,10 +388,21 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `else
     wire        sc_nc    = f_rs2[10];
 `endif
+    // ctl bit 11 (with bit 9): the fp32 rows leave through the output write stream as AXI write bursts
+    // (VX_CFG_TCU_SEQ_OSTREAM); completion = the tile's last write response. Same contract as bit 10.
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    wire        sc_os    = f_rs2[11] && f_rs2[9];
+`else
+    wire        sc_os    = 1'b0;
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[11],
+        ("%t: *** %s tacc.st ctl bit 11 (output stream) needs VX_CFG_TCU_SEQ_OSTREAM", $time, INSTANCE_ID))
+`endif
 `else
     wire        sc_fp    = 1'b0;
     wire        sc_nc    = 1'b0;
+    wire        sc_os    = 1'b0;
     `UNUSED_VAR (sc_nc)
+    `UNUSED_VAR (sc_os)
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[9],
         ("%t: *** %s tacc.st fp32 dequant needs VX_CFG_TCU_SEQ_STF", $time, INSTANCE_ID))
 `endif
@@ -415,7 +432,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [2:0]            gm_done_xs [NB];
     wire [1:0]            gm_done_ws [NB];
     wire [3:0]            gm_done_tile [NB];
-    wire [NB-1:0]         st_done_ev;
+    wire [NB-1:0]         st_done_ev;     // tile read out (frees it for the next tgemm, pops the store queue)
+    wire [NB-1:0]         st_pend_ev;     // tacc.st complete for its warp (output stream: at the tile's last BRESP)
+    wire                  os_cmpl_ev;     // output stream: a tile's last write response
+    wire [NW_WIDTH-1:0]   os_cmpl_wid;
     wire [NW_WIDTH-1:0]   st_done_wid [NB];
     wire [3:0]            st_done_tile [NB];
 
@@ -486,11 +506,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             for (integer w = 0; w < NW; ++w) begin
                 automatic logic [15:0] inc = 16'(pend_inc_w[w]);
                 automatic logic [15:0] dec = 16'(ldx_done_ev && (ldx_done_wid == NW_WIDTH'(w)))
-                                           + 16'(lws_done_ev && (lws_done_head.wid == NW_WIDTH'(w)));
+                                           + 16'(lws_done_ev && (lws_done_head.wid == NW_WIDTH'(w)))
+                                           + 16'(os_cmpl_ev && (os_cmpl_wid == NW_WIDTH'(w)));
                 for (integer b = 0; b < NB; ++b) begin
                     dec = dec + 16'(ldw_done_ev[b] && (ldw_done_wid[b] == NW_WIDTH'(w)))
                               + 16'(gm_done_ev[b]  && (gm_done_wid[b]  == NW_WIDTH'(w)))
-                              + 16'(st_done_ev[b]  && (st_done_wid[b]  == NW_WIDTH'(w)));
+                              + 16'(st_pend_ev[b]  && (st_done_wid[b]  == NW_WIDTH'(w)));
                 end
                 pending[w] <= pending[w] + inc - dec;
             end
@@ -589,6 +610,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         f_st.cap    = a_gm_iss[f_st_blk][f_rs2[3:0]];
         f_st.fp     = sc_fp;
         f_st.nc     = sc_nc;
+        f_st.os     = sc_os;
     `ifdef VX_CFG_TCU_SEQ_STF
         f_st.wsp    = cfg_r[f_wid][CFG_WSCALE];
         f_st.xsp    = cfg_r[f_wid][CFG_XSCALE];
@@ -1776,6 +1798,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         `UNUSED_VAR (so_rd_i_d)
         assign st_pop[b]       = ((so_ph == 3'd4) && dq_rsp[b]) || ((so_ph == 3'd5) && dqs_done[b]);
         assign st_done_ev[b]   = st_pop[b];
+        assign st_pend_ev[b]   = st_pop[b] && ~((so_ph == 3'd5) && sh.os);   // ostream tiles complete at their last BRESP
         assign st_done_wid[b]  = sh.wid;
         assign st_done_tile[b] = sh.tile;
 
@@ -1960,9 +1983,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `endif
     reg  [2:0]       dq_sf_wp, dq_sf_rp;
     wire             dq_sf_push = dq_row_done && ~dq_row_skip;
-    wire             dq_st_req  = dq_run && (dq_sf_cnt != 4'd0);
+    // output stream (ctl bit 11): rows leave the store FIFO to the burst writer instead of the LSU
+    wire             os_pop;          // the burst writer takes the FIFO head this cycle
+    wire             os_flushed;      // ... and has closed the tile's open bursts (1 when not streaming)
+    reg  [DQ_SFD-1:0] dq_sf_j;        // FIFO entry's weight row is in the upper half (n >= 32): open-burst slot
+    wire             dq_st_req  = dq_run && (dq_sf_cnt != 4'd0) && ~dq_cmd.os;
     reg  [6:0]       dq_retired;
-    wire             dq_fin     = dq_run && (dq_retired == 7'd64);
+    wire             dq_fin     = dq_run && (dq_retired == 7'd64) && os_flushed;
 
     // LSU request: a scale read (priority) or a row store
     wire dq_sel_scl = dq_scl_req;
@@ -2045,7 +2072,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 if (dq_c == 3'd7) dq_bi <= dq_bi + 5'd1;
             end
             if (dq_ov && (dq_omp != 2'd3)) begin dq_rowb[{dq_omp, 1'b0}] <= dq_o0; dq_rowb[{dq_omp, 1'b1}] <= dq_o1; end
-            if (dq_run) dq_retired <= dq_retired + 7'(dq_row_skip) + 7'(dq_st_fire);
+            if (dq_run) dq_retired <= dq_retired + 7'(dq_row_skip) + 7'(dq_st_fire) + 7'(os_pop);
             if (dq_fin) begin
                 dq_run <= 1'b0; cx_v[dq_rc] <= 1'b0; cx_old <= ~dq_rc;
             end
@@ -2057,12 +2084,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             dq_rows_fl <= dq_rows_fl + 4'(dq_can_issue && dq_row_start) - 4'(dq_row_done);
             if (dq_sf_push) begin
                 dq_sf_n[dq_sf_wp] <= dq_on;
+                dq_sf_j[dq_sf_wp] <= dq_on[5];
                 dq_sf_a[dq_sf_wp] <= dq_cmd.dst + 32'(dq_on) * dq_cmd.stride;
                 dq_sf_d[dq_sf_wp] <= {dq_o1, dq_o0, dq_rowb[5], dq_rowb[4], dq_rowb[3], dq_rowb[2], dq_rowb[1], dq_rowb[0]};
                 dq_sf_wp <= dq_sf_wp + 3'd1;
             end
-            if (dq_st_fire) dq_sf_rp <= dq_sf_rp + 3'd1;
-            dq_sf_cnt <= dq_sf_cnt + 4'(dq_sf_push) - 4'(dq_st_fire);
+            if (dq_st_fire || os_pop) dq_sf_rp <= dq_sf_rp + 3'd1;
+            dq_sf_cnt <= dq_sf_cnt + 4'(dq_sf_push) - 4'(dq_st_fire) - 4'(os_pop);
         end
         if (dq_rsp_fire) begin
             for (integer l = 0; l < 8; ++l) begin
@@ -2099,6 +2127,209 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         end
     end
 `endif
+
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // -----------------------------------------------------------------------------------------------------------
+    // Output stream burst writer (tacc.st fp + ctl bit 11; agent/tmp/lbatch/DESIGN.md section 3).
+    // Rows (8 fp32 = 32 B at dst + n*ACC_STRIDE) come from the store FIFO. Two open write-combining bursts,
+    // one per weight-row half (n < 32 / n >= 32: the dequant order alternates them), each a 16-beat (1 KB) buffer.
+    // A row extends its slot's open burst if it starts where that burst ends, stays within 16 beats and within
+    // the burst's 4 KB page; otherwise the open burst is closed (queued for sending) and a new one opened in a free
+    // buffer. At the end of a tile both open bursts are closed; the one closed last carries the tile's warp id and
+    // a "last" flag. Bursts go out in queue order (AW, then their W beats); B responses come back in order (one
+    // AXI ID), and the last one of a tile is the tacc.st's completion (warp pending count).
+    // -----------------------------------------------------------------------------------------------------------
+    localparam OB_N   = 4;                         // burst buffers
+    localparam OB_W   = 2;
+    localparam OB_BTS = 16;                        // beats per buffer
+    localparam OB_AW  = VX_OWR_ADDR_WIDTH;
+
+    reg  [OB_N-1:0]            ob_busy;            // buffer open or queued/sending
+    reg  [OB_AW-1:0]           ob_base [OB_N];     // first beat address
+    reg  [4:0]                 ob_nbt  [OB_N];     // beats used (1..16)
+    reg  [OB_N-1:0][OB_BTS-1:0][15:0] ob_wen;      // word strobes per beat
+    reg  [31:0]                ob_data [OB_N*OB_BTS][16];   // buffer x beat x word
+    reg  [1:0]                 ob_ov;              // open slot valid (slot = weight-row half)
+    reg  [OB_W-1:0]            ob_ob [2];          // open slot -> buffer
+    reg  [31:0]                ob_end [2];         // byte address after the slot's last row
+
+    // send queue (closed bursts) and B tracking
+    reg  [OB_W-1:0]            oq_buf  [OB_N];
+    reg  [OB_N-1:0]            oq_last;
+    reg  [NW_WIDTH-1:0]        oq_wid  [OB_N];
+    reg  [OB_W:0]              oq_cnt;
+    reg  [OB_W-1:0]            oq_wp, oq_rp;
+
+    // ---- head row
+    wire [31:0]  oh_a    = dq_sf_a[dq_sf_rp];
+    wire         oh_j    = dq_sf_j[dq_sf_rp];
+    wire [255:0] oh_d    = dq_sf_d[dq_sf_rp];
+    wire [31:0]  oh_e    = oh_a + 32'd32;
+    wire [3:0]   oh_w    = oh_a[5:2];              // word offset of the row inside its first beat
+    wire         oh_v    = dq_run && (dq_sf_cnt != 4'd0) && dq_cmd.os;
+    // extension test against the slot's open burst
+    wire [OB_W-1:0] oh_ob   = ob_ob[oh_j];
+    wire [31:0]  oh_base_b  = 32'(ob_base[oh_ob]) << 6;
+    wire [31:0]  oh_lastb   = (oh_e - 32'd1) >> 6;           // beat address of the row's last byte
+    wire         oh_ext     = ob_ov[oh_j] && (ob_end[oh_j] == oh_a)
+                           && ((oh_lastb - 32'(ob_base[oh_ob])) < 32'(OB_BTS))
+                           && (((oh_e - 32'd1) >> 12) == (oh_base_b >> 12));
+    // a free buffer for a new burst
+    logic [OB_W-1:0] ob_free_i;
+    logic            ob_free_v;
+    always_comb begin
+        ob_free_i = '0; ob_free_v = 1'b0;
+        for (integer i = OB_N - 1; i >= 0; --i) if (~ob_busy[i]) begin ob_free_i = OB_W'(i); ob_free_v = 1'b1; end
+    end
+    wire oq_full = (oq_cnt == (OB_W+1)'(OB_N));
+    // a new burst: needs a free buffer and, if the slot is open, queue room to close it first
+    wire oh_new  = ~oh_ext && ob_free_v && (~ob_ov[oh_j] || ~oq_full);
+    // tile end: close the open slots once every row is in (dq_retired == 64 counts the popped rows)
+    wire tile_rows_in = dq_run && dq_cmd.os && (dq_retired == 7'd64);
+    wire fl_close0    = tile_rows_in && ob_ov[0] && ~oq_full;
+    wire fl_close1    = tile_rows_in && ~ob_ov[0] && ob_ov[1] && ~oq_full;
+    assign os_pop     = oh_v && ~tile_rows_in && (oh_ext || oh_new);
+    assign os_flushed = ~(dq_run && dq_cmd.os) || ~(|ob_ov);
+    wire   close_new  = os_pop && ~oh_ext && ob_ov[oh_j];      // the row closes its slot's burst
+    wire   oq_push    = close_new || fl_close0 || fl_close1;
+    wire [OB_W-1:0] oq_push_buf  = close_new ? ob_ob[oh_j] : (fl_close0 ? ob_ob[0] : ob_ob[1]);
+    // the flush that empties the last open slot carries the tile's completion
+    wire   oq_push_last = (fl_close0 && ~ob_ov[1]) || fl_close1;
+
+    // ---- sender: AW of the queue head, then its beats
+    reg            os_snd;                          // sending the head's W beats
+    reg  [4:0]     os_bt;
+    wire [OB_W-1:0] os_hb = oq_buf[oq_rp];
+    wire           os_aw_v = (oq_cnt != '0) && ~os_snd;
+    assign owr_bus_if.req_valid     = os_aw_v;
+    assign owr_bus_if.req_data.addr = ob_base[os_hb];
+    assign owr_bus_if.req_data.len  = VX_OWR_LEN_WIDTH'(ob_nbt[os_hb] - 5'd1);
+    wire           os_aw_fire = os_aw_v && owr_bus_if.req_ready;
+    wire [5:0]     os_rd_row  = 6'(32'(os_hb) * OB_BTS + 32'(os_bt));
+    logic [511:0]  os_wdata;
+    logic [63:0]   os_wstrb;
+    always_comb begin
+        for (integer w = 0; w < 16; ++w) begin
+            os_wdata[w*32 +: 32] = ob_data[os_rd_row][w];
+            os_wstrb[w*4 +: 4]   = {4{ob_wen[os_hb][os_bt[3:0]][w]}};
+        end
+    end
+    wire           os_w_last = (os_bt == ob_nbt[os_hb] - 5'd1);
+    assign owr_bus_if.dat_valid     = os_snd;
+    assign owr_bus_if.dat_data.data = os_wdata;
+    assign owr_bus_if.dat_data.strb = VX_OWR_BEAT_SIZE'(os_wstrb);
+    assign owr_bus_if.dat_data.last = os_w_last;
+    wire           os_w_fire = os_snd && owr_bus_if.dat_ready;
+    wire           os_sent   = os_w_fire && os_w_last;   // the head burst's data is out: free its buffer
+
+    // B FIFO: {last, wid} per burst in flight (AW accepted .. B), in order
+    wire           ob_b_full;
+    wire           ob_b_empty;
+    wire           ob_b_last;
+    wire [NW_WIDTH-1:0] ob_b_wid;
+    VX_fifo_queue #(
+        .DATAW (1 + NW_WIDTH),
+        .DEPTH (32)
+    ) ob_bq (
+        .clk     (clk),
+        .reset   (reset),
+        .push    (os_aw_fire),
+        .pop     (owr_bus_if.rsp_valid),
+        .data_in ({oq_last[oq_rp], oq_wid[oq_rp]}),
+        .data_out({ob_b_last, ob_b_wid}),
+        .empty   (ob_b_empty),
+        .full    (ob_b_full),
+        `UNUSED_PIN (alm_empty),
+        `UNUSED_PIN (alm_full),
+        `UNUSED_PIN (size)
+    );
+    assign owr_bus_if.rsp_ready = 1'b1;
+    assign os_cmpl_ev  = owr_bus_if.rsp_valid && ob_b_last;
+    assign os_cmpl_wid = ob_b_wid;
+    `RUNTIME_ASSERT(~(owr_bus_if.rsp_valid && ob_b_empty), ("%t: *** %s output stream: unexpected write response", $time, INSTANCE_ID))
+    `RUNTIME_ASSERT(~(os_aw_fire && ob_b_full), ("%t: *** %s output stream: B queue overflow", $time, INSTANCE_ID))
+
+    // ---- the row's word placement: word i of the row goes to beat (oh_w + i) / 16 of the burst, word (oh_w + i) % 16
+    wire [OB_W-1:0] ow_buf  = oh_ext ? oh_ob : ob_free_i;
+    wire [OB_AW-1:0] ow_base = oh_ext ? ob_base[oh_ob] : OB_AW'(oh_a >> 6);
+    wire [3:0]      ow_b0   = 4'(32'(oh_a >> 6) - 32'(ow_base));    // beat of the row's first word
+
+    always_ff @(posedge clk) begin
+        if (reset) begin
+            ob_busy <= '0; ob_ov <= '0; oq_cnt <= '0; oq_wp <= '0; oq_rp <= '0; os_snd <= 1'b0; os_bt <= '0;
+        end else begin
+            // close (queue) a burst
+            if (oq_push) begin
+                oq_buf[oq_wp]  <= oq_push_buf;
+                oq_last[oq_wp] <= oq_push_last;
+                oq_wid[oq_wp]  <= dq_cmd.wid;
+                oq_wp <= oq_wp + OB_W'(1);
+            end
+            if (fl_close0) ob_ov[0] <= 1'b0;
+            if (fl_close1) ob_ov[1] <= 1'b0;
+            // place a row
+            if (os_pop) begin
+                if (~oh_ext) begin
+                    ob_busy[ob_free_i] <= 1'b1;
+                    ob_base[ob_free_i] <= OB_AW'(oh_a >> 6);
+                    ob_wen[ob_free_i]  <= '0;
+                    ob_ov[oh_j] <= 1'b1;
+                    ob_ob[oh_j] <= ob_free_i;
+                end
+                ob_end[oh_j] <= oh_e;
+                ob_nbt[ow_buf] <= 5'(oh_lastb - 32'(ow_base)) + 5'd1;
+                for (integer i = 0; i < 8; ++i) begin
+                    if (4'(i) < dq_cmd.mlim) begin
+                        automatic logic [4:0] wp = 5'(oh_w) + 5'(i);
+                        automatic logic [3:0] bt = ow_b0 + 4'(wp[4]);
+                        ob_wen[ow_buf][bt][wp[3:0]] <= 1'b1;
+                    end
+                end
+            end
+            // send
+            if (os_aw_fire) begin os_snd <= 1'b1; os_bt <= '0; end
+            if (os_w_fire) os_bt <= os_bt + 5'd1;
+            if (os_sent) begin
+                os_snd <= 1'b0;
+                ob_busy[os_hb] <= 1'b0;
+                oq_rp <= oq_rp + OB_W'(1);
+            end
+            oq_cnt <= oq_cnt + (OB_W+1)'(oq_push) - (OB_W+1)'(os_sent);
+        end
+        // buffer data (no reset)
+        if (os_pop) begin
+            for (integer i = 0; i < 8; ++i) begin
+                automatic logic [4:0] wp = 5'(oh_w) + 5'(i);
+                automatic logic [3:0] bt = ow_b0 + 4'(wp[4]);
+                ob_data[32'(ow_buf) * OB_BTS + 32'(bt)][wp[3:0]] <= oh_d[i*32 +: 32];
+            end
+        end
+    end
+    // a row never needs the buffer that is being sent (sent buffers are never open), and a new burst opened in
+    // the cycle its slot closes takes a different (free) buffer
+`ifdef DBG_OSTREAM
+    reg [15:0] dbg_n;
+    always_ff @(posedge clk) begin
+        if (reset) dbg_n <= '0;
+        else begin
+            if (os_pop && dbg_n < 400) begin dbg_n <= dbg_n + 1; $display("%t: %s OS pop a=0x%0h j=%0d ext=%0d buf=%0d retired=%0d", $time, INSTANCE_ID, oh_a, oh_j, oh_ext, ow_buf, dq_retired); end
+            if (oq_push && dbg_n < 400) $display("%t: %s OS close buf=%0d last=%0d", $time, INSTANCE_ID, oq_push_buf, oq_push_last);
+            if (os_aw_fire && dbg_n < 400) $display("%t: %s OS AW base=0x%0h nbt=%0d", $time, INSTANCE_ID, 32'(ob_base[os_hb]) << 6, ob_nbt[os_hb]);
+            if (owr_bus_if.rsp_valid && dbg_n < 400) $display("%t: %s OS B last=%0d wid=%0d", $time, INSTANCE_ID, ob_b_last, ob_b_wid);
+            if (dq_fin && dq_cmd.os && dbg_n < 400) $display("%t: %s OS tile fin", $time, INSTANCE_ID);
+        end
+    end
+`endif
+    `RUNTIME_ASSERT(~(os_pop && ~oh_ext && ~ob_free_v), ("%t: *** %s output stream: no free buffer", $time, INSTANCE_ID))
+    `RUNTIME_ASSERT(~(oq_push && oq_full), ("%t: *** %s output stream: send queue overflow", $time, INSTANCE_ID))
+    `RUNTIME_ASSERT(~(dq_run && dq_cmd.os && (dq_cmd.dst[1:0] != 2'd0)), ("%t: *** %s output stream: dst not 4 B aligned", $time, INSTANCE_ID))
+`else
+    assign os_pop      = 1'b0;
+    assign os_flushed  = 1'b1;
+    assign os_cmpl_ev  = 1'b0;
+    assign os_cmpl_wid = '0;
+    `UNUSED_VAR (dq_sf_j)
+`endif
     for (genvar b = 0; b < NB; ++b) begin : g_dqs_done
         assign dqs_done[b] = dq_fin && (cx_b[dq_rc] == BK_W'(b));
     end
@@ -2107,6 +2338,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                       || (dq_cmd.nlim == 7'd0) || (dq_cmd.nlim > 7'd64) || (dq_cmd.mlim == 4'd0) || (dq_cmd.mlim > 4'd8))),
         ("%t: *** %s tacc.st fp: bad operands (dst/stride/scales 4 B aligned, 1 <= nlim <= 64, 1 <= mlim <= 8)", $time, INSTANCE_ID))
 `else
+    assign os_cmpl_ev  = 1'b0;
+    assign os_cmpl_wid = '0;
     assign dqr_valid = 1'b0;
     assign dqr_req   = '0;
     assign dqs_done  = '0;

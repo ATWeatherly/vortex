@@ -342,6 +342,10 @@ VX_CFG_TCU_SEQ_ONLY = false
 # Sequencer without the tbuf.ldw weight loader (requires VX_CFG_TSU_ENABLE): W slots are filled only by TSU stream
 # landing (tbuf.ldws); tbuf.ldw is illegal (RUNTIME_ASSERT). tbuf.ldx, STF and landing unchanged. Off by default.
 VX_CFG_TCU_SEQ_NO_LDW = false
+# Output stream (large-batch plan L5-L8, agent/tmp/lbatch/DESIGN.md section 3): tacc.st ctl bit 11 (with bit 9) writes
+# the fp32 dequant results as AXI write bursts on a dedicated write side of stream master 0 instead of 32 B LSU
+# row stores; completion = the last write response. Requires VX_CFG_TCU_SEQ_STF and VX_CFG_TSU_ENABLE; v1: one core.
+VX_CFG_TCU_SEQ_OSTREAM = false
 
 [dxa]
 # Cluster-level DXA engine count, decoupled from cores/socket size.

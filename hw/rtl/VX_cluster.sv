@@ -36,6 +36,9 @@ module VX_cluster import VX_gpu_pkg::*, VX_tlb_pkg::*;
 
     // Tile-stream masters (one dummy per socket when the TSU is off)
     VX_stream_bus_if.master     str_bus_if [`UP(SOCKET_STR_PORTS) * NUM_SOCKETS],
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    VX_owr_bus_if.master        owr_bus_if [1],   // output write stream (v1: one core, socket 0)
+`endif
 
     // KMU bus
     VX_kmu_bus_if.slave         kmu_bus_if[1],
@@ -388,6 +391,9 @@ module VX_cluster import VX_gpu_pkg::*, VX_tlb_pkg::*;
             .mem_bus_if     (socket_mem_bus_if[socket_id * L1_MEM_PORTS +: L1_MEM_PORTS]),
 
             .str_bus_if     (str_bus_if[socket_id * `UP(SOCKET_STR_PORTS) +: `UP(SOCKET_STR_PORTS)]),
+        `ifdef VX_CFG_TCU_SEQ_OSTREAM
+            .owr_bus_if     (owr_bus_if),
+        `endif
 
         `ifdef VX_CFG_VM_ENABLE
             .cluster_tlb_bus_if (per_socket_tlb_bus_if[socket_id]),
