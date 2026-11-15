@@ -72,6 +72,21 @@ static inline uint32_t vx_tacc_ctl_fp_nc(uint32_t acc_tile, uint32_t n_mode) {
   return vx_tacc_ctl_fp(acc_tile, n_mode) | (1u << 10);
 }
 
+// Large-batch path (VX_CFG_TCU_SEQ_LBATCH; tgemm_isa.md): one tgemm runs S = 1..16 slabs, slab s multiplying the W slot
+// against X slot (x_slot + s) & 15 into acc tile (tile + s) & 15 of the same block; k_off16 is 7 bits. S = 1 encodes
+// exactly as vx_tgemm_ctl (for k_off16 < 128, x_slot < 8).
+static inline uint32_t vx_tgemm_ctl_slabs(uint32_t acc_tile, uint32_t x_slot, uint32_t w_slot, uint32_t accumulate,
+                                          uint32_t k_off16, uint32_t slabs) {
+  return (acc_tile & 0x3f) | ((x_slot & 7) << 6) | ((w_slot & 0xf) << 9) | ((accumulate & 1) << 15)
+       | ((k_off16 & 0x7f) << 17) | (((slabs - 1) & 0xf) << 24) | (((x_slot >> 3) & 1) << 29);
+}
+// tbuf.ldx x_slot operand under LBATCH: 4-bit slot (X_ROWS up to 128 rows fill slots x_slot .. x_slot + rows/8 - 1)
+#define VX_TBUF_X_SLOT(s) ((s) & 15u)
+// stream tacc.st fp: S tiles tile .. tile + S-1 as one 64 x (8*S) fp32 block, LIMITS mlim = [15:8] (1..8*S)
+static inline uint32_t vx_tacc_ctl_fp_slabs(uint32_t acc_tile, uint32_t slabs) {
+  return vx_tacc_ctl_fp(acc_tile, 0) | (((slabs - 1) & 0xf) << 28);
+}
+
 static inline void vx_tcfg(uint32_t field, uint32_t value) {
   __asm__ volatile (".insn r %0, 5, 5, x0, %1, %2" :: "i"(RISCV_CUSTOM0), "r"(field), "r"(value) : "memory");
 }

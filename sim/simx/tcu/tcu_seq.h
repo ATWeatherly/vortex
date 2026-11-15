@@ -41,7 +41,16 @@ namespace vortex {
 class TcuSeq {
 public:
   static constexpr uint32_t kBlocks    = VX_CFG_NUM_TCU_SEQ_BLOCKS;
+#ifdef VX_CFG_TCU_SEQ_LBATCH
+  // large-batch tensor path (bench docs/spec/large_batch_tensor_plan.md, tgemm_isa.md §3.4): 16 X slots (128 rows),
+  // multi-slab tgemm (ctl[27:24] = S-1), 128-row tbuf.ldx, stream tacc.st fp (ctl[31:28] = S-1, LIMITS mlim [15:8])
+  static constexpr uint32_t kXSlots    = 16;
+  static constexpr bool     kLBatch    = true;
+#else
   static constexpr uint32_t kXSlots    = 8;
+  static constexpr bool     kLBatch    = false;
+#endif
+  static constexpr uint32_t kStreamValsPerCycle = 4;   // LBATCH stream store: results per cycle (L7)
   static constexpr uint32_t kXRows     = 8;
   static constexpr uint32_t kXRowBytes = 2048;
   static constexpr uint32_t kWSlots    = 4;                 // per block
@@ -221,19 +230,27 @@ private:
 
   bool ldx(uint32_t wid, uint32_t src, uint32_t rs2, uint64_t now) {
     auto& c = cfg_.at(wid);
-    uint32_t slot = rs2 & 7u;
+    uint32_t slot = kLBatch ? (rs2 & 15u) : (rs2 & 7u);
     if (outstanding(kBlocks, now) >= kQueueDepth) return false;
     uint32_t rows = c[X_ROWS], kt = c[KT];
-    assert(rows >= 1 && rows <= kXRows && kt % 16 == 0 && kt <= kXRowBytes);
-    auto& s = x_.at(slot);
-    std::fill(s.begin(), s.end(), 0);
+    const uint32_t max_rows = kLBatch ? kXRows * kXSlots : kXRows; (void)max_rows;
+    assert(rows >= 1 && rows <= max_rows && kt % 16 == 0 && kt <= kXRowBytes);
+    // LBATCH: rows r land in slot (slot + r/8) & 15, row r % 8; the touched slots are zeroed first (rows >= X_ROWS = 0)
+    const uint32_t nsl = (rows + kXRows - 1) / kXRows;
+    uint64_t war = 0;
+    for (uint32_t j = 0; j < nsl; ++j) {
+      auto& s = x_.at((slot + j) % kXSlots);
+      std::fill(s.begin(), s.end(), 0);
+      war = std::max(war, x_read_end_.at((slot + j) % kXSlots));
+    }
     for (uint32_t m = 0; m < rows; ++m)
-      read_mem((uint64_t)src + (uint64_t)m * c[X_STRIDE], s.data() + m * kXRowBytes, kt);
+      read_mem((uint64_t)src + (uint64_t)m * c[X_STRIDE],
+               x_.at((slot + m / kXRows) % kXSlots).data() + (m % kXRows) * kXRowBytes, kt);
     bool lm = mem_.is_lmem(src);
     uint64_t dur = lm ? (uint64_t)rows * kt / 32 : kGlobalLat + (uint64_t)rows * kt / 64;
-    uint64_t start = std::max({now + 1, ldx_free_, x_read_end_.at(slot)});
+    uint64_t start = std::max({now + 1, ldx_free_, war});
     ldx_free_ = start + (lm ? dur : dur - kGlobalLat);
-    x_ready_.at(slot) = start + dur;
+    for (uint32_t j = 0; j < nsl; ++j) x_ready_.at((slot + j) % kXSlots) = start + dur;
     push(start + dur, wid, kBlocks);
     ++perf_.loads_x;
     return true;
@@ -284,6 +301,14 @@ private:
     uint32_t mode = (ctl >> 13) & 3u;
     bool accumulate = (ctl >> 15) & 1u, notify = (ctl >> 16) & 1u;
     uint32_t koff = ((ctl >> 17) & 0x7ffu) * 16;
+    // LBATCH: k_off16 = ctl[23:17], S-1 = ctl[27:24], x_slot bit 3 = ctl[29]; slab s: acc tile (t+s)&15, X slot (xs+s)&15
+    uint32_t S = 1;
+    if (kLBatch) {
+      koff = ((ctl >> 17) & 0x7fu) * 16;
+      S = ((ctl >> 24) & 0xfu) + 1;
+      xs |= ((ctl >> 29) & 1u) << 3;
+      if (S > 1 && mode != 0) { std::cerr << "*** tgemm: slab loop needs n_mode 0 (ctl 0x" << std::hex << ctl << std::dec << ")" << std::endl; std::abort(); }
+    }
     if (b >= kBlocks || wb != b || mode > 2 || K % 16 != 0) {
       std::cerr << "*** tgemm: illegal control 0x" << std::hex << ctl << std::dec << " K=" << K << std::endl;
       std::abort();
@@ -294,27 +319,36 @@ private:
     const uint32_t wkt = w_kt_.at(b).at(wsl);
     assert(koff + K <= wkt && koff + K <= kXRowBytes);
     assert((uint64_t)cols * wkt <= kWSlotBytes);
-    const auto& X = x_.at(xs);
     const auto& W = w_.at(b).at(wsl);
-    auto& D = acc_.at(b).at(t);
-    for (uint32_t m = 0; m < rows; ++m) {
-      const int8_t* xr = X.data() + (size_t)m * kXRowBytes + koff;
-      for (uint32_t n = 0; n < cols; ++n) {
-        const int8_t* wr = W.data() + (size_t)n * wkt + koff;
-        int64_t s = 0;
-        for (uint32_t k = 0; k < K; ++k) s += (int32_t)xr[k] * (int32_t)wr[k];
-        uint32_t prev = accumulate ? (uint32_t)D[m * cols + n] : 0u;
-        D[m * cols + n] = (int32_t)(prev + (uint32_t)(int32_t)s);
+    uint64_t start = std::max({now + 1, blk_free_.at(b), w_ready_.at(b).at(wsl)});
+    for (uint32_t sl = 0; sl < S; ++sl) {
+      const uint32_t xsl = (xs + sl) % kXSlots, tl = (t + sl) & 15u;
+      const auto& X = x_.at(xsl);
+      auto& D = acc_.at(b).at(tl);
+      for (uint32_t m = 0; m < rows; ++m) {
+        const int8_t* xr = X.data() + (size_t)m * kXRowBytes + koff;
+        for (uint32_t n = 0; n < cols; ++n) {
+          const int8_t* wr = W.data() + (size_t)n * wkt + koff;
+          int64_t s = 0;
+          for (uint32_t k = 0; k < K; ++k) s += (int32_t)xr[k] * (int32_t)wr[k];
+          uint32_t prev = accumulate ? (uint32_t)D[m * cols + n] : 0u;
+          D[m * cols + n] = (int32_t)(prev + (uint32_t)(int32_t)s);
+        }
       }
+      start = std::max({start, x_ready_.at(xsl), acc_ready_.at(b).at(tl)});
     }
-    uint64_t start = std::max({now + 1, blk_free_.at(b), w_ready_.at(b).at(wsl), x_ready_.at(xs), acc_ready_.at(b).at(t)});
-    blk_free_.at(b) = start + K;
-    uint64_t end = start + K + kGemmFill;
-    acc_ready_.at(b).at(t) = end;
+    // timing: the block streams the S slabs back to back (K cycles each) after all operands are ready
+    blk_free_.at(b) = start + (uint64_t)S * K;
+    uint64_t end = start + (uint64_t)S * K + kGemmFill;
+    for (uint32_t sl = 0; sl < S; ++sl) {
+      const uint32_t xsl = (xs + sl) % kXSlots, tl = (t + sl) & 15u;
+      const uint64_t e = start + (uint64_t)(sl + 1) * K + kGemmFill;
+      acc_ready_.at(b).at(tl) = e;
+      x_read_end_.at(xsl) = std::max(x_read_end_.at(xsl), e);
+    }
     w_read_end_.at(b).at(wsl) = std::max(w_read_end_.at(b).at(wsl), end);
-    x_read_end_.at(xs) = std::max(x_read_end_.at(xs), end);
     push(end, wid, b, notify, c[NOTIFY_BAR]);
-    ++perf_.gemms; perf_.gemm_k += K;
+    ++perf_.gemms; perf_.gemm_k += (uint64_t)S * K;
     return true;
   }
 
@@ -347,31 +381,40 @@ private:
   bool acc_st_fp(uint32_t wid, uint32_t dst, uint32_t ctl, uint64_t now) {
     auto& c = cfg_.at(wid);
     uint32_t acc_tile = ctl & 0x3fu, b = acc_tile >> 4, t = acc_tile & 0xfu, mode = (ctl >> 6) & 3u;
-    const uint32_t nlim = c[LIMITS] & 0x7fu, mlim = (c[LIMITS] >> 8) & 0xfu, stride = c[ACC_STRIDE];
+    // LBATCH stream store: S-1 = ctl[31:28] tiles t..t+S-1 (wrapping in the block), mlim = LIMITS[15:8] (<= 8*S);
+    // value m of row n comes from tile (t + m/8) & 15, row m % 8
+    const uint32_t S = kLBatch ? ((ctl >> 28) & 0xfu) + 1 : 1u;
+    const uint32_t nlim = c[LIMITS] & 0x7fu, stride = c[ACC_STRIDE];
+    const uint32_t mlim = kLBatch ? (c[LIMITS] >> 8) & 0xffu : (c[LIMITS] >> 8) & 0xfu;
     if (mode != 0 || mem_.is_lmem(dst) || (dst & 3u) || (stride & 3u) || stride == 0 || nlim == 0 || nlim > 64
-        || mlim == 0 || mlim > 8 || ((ctl >> 8) & 1u)) {
+        || mlim == 0 || mlim > 8 * S || ((ctl >> 8) & 1u)) {
       std::cerr << "*** tacc.st fp: illegal dst 0x" << std::hex << dst << " ctl 0x" << ctl << " limits 0x" << c[LIMITS]
                 << std::dec << " stride " << stride << std::endl;
       std::abort();
     }
     if (outstanding(b, now) >= kQueueDepth) return false;
-    float ws[64], xs[8];
+    float ws[64], xs[128];
     mem_.read(c[WSCALE], ws, (uint64_t)nlim * 4);
     mem_.read(c[XSCALE], xs, (uint64_t)mlim * 4);
-    const auto& D = acc_.at(b).at(t);
     for (uint32_t n = 0; n < nlim; ++n) {
-      float row[8];
+      float row[128];
       for (uint32_t m = 0; m < mlim; ++m) {
-        volatile float f  = (float)D[m * 64 + n];
+        const auto& D = acc_.at(b).at((t + m / 8) & 15u);
+        volatile float f  = (float)D[(m % 8) * 64 + n];
         volatile float p1 = f * ws[n];
         volatile float p2 = p1 * xs[m];
         row[m] = 0.0f + p2;
       }
       mem_.write((uint64_t)dst + (uint64_t)n * stride, row, (uint64_t)mlim * 4);
     }
-    uint64_t dur = kGlobalLat + 64 * 8 / 2;
-    uint64_t start = std::max({now + 1, acc_ready_.at(b).at(t), acc_st_free_.at(b)});
-    acc_st_free_.at(b) = start + 64 * 8 / 2;
+    // timing: S = 1 (stock) = 2 values/cycle through the dequant unit, unchanged under LBATCH (L1: the stock path stays
+    // cycle-identical); an S > 1 stream store = kStreamValsPerCycle
+    const bool strm = kLBatch && S > 1;
+    const uint64_t vals = strm ? (uint64_t)nlim * mlim : 64 * 8, rate = strm ? kStreamValsPerCycle : 2;
+    uint64_t dur = kGlobalLat + vals / rate;
+    uint64_t start = std::max(now + 1, acc_st_free_.at(b));
+    for (uint32_t sl = 0; sl < S; ++sl) start = std::max(start, acc_ready_.at(b).at((t + sl) & 15u));
+    acc_st_free_.at(b) = start + vals / rate;
     push(start + dur, wid, b);
     ++perf_.acc_st;
     return true;

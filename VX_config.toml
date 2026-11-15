@@ -342,6 +342,10 @@ VX_CFG_TCU_SEQ_ONLY = false
 # Sequencer without the tbuf.ldw weight loader (requires VX_CFG_TSU_ENABLE): W slots are filled only by TSU stream
 # landing (tbuf.ldws); tbuf.ldw is illegal (RUNTIME_ASSERT). tbuf.ldx, STF and landing unchanged. Off by default.
 VX_CFG_TCU_SEQ_NO_LDW = false
+# Large-batch tensor path (bench docs/spec/large_batch_tensor_plan.md, tgemm_isa.md): 16 X slots (128 rows), multi-slab
+# tgemm (ctl[27:24] = S-1), 128-row tbuf.ldx, stream tacc.st fp (ctl[31:28] = S-1, LIMITS mlim [15:8]). SimX golden
+# model only for now (RTL: seq-area / seq-only). Off by default; off = today's encoding and timing exactly.
+VX_CFG_TCU_SEQ_LBATCH = false
 
 [dxa]
 # Cluster-level DXA engine count, decoupled from cores/socket size.
