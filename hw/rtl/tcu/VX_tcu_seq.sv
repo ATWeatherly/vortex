@@ -99,19 +99,47 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `else
     localparam KT_MAX  = 2048;
 `endif
+    // Large-batch path (VX_CFG_TCU_SEQ_LBATCH; bench docs/spec/large_batch_tensor_plan.md, agent lbatch DESIGN.md §1):
+    //   16 X slots of KX_MAX bytes per row (whole-K activation residency, URAM), tcfg XKOFF (X column offset of
+    //   tbuf.ldx landing and tgemm X reads), tbuf.ldx X_ROWS up to 128 over consecutive slots, tgemm ctl[27:24] = S-1
+    //   slabs (slab s: X slot xs+s, acc tile t+s, the W slot stationary), 32 acc tiles per block in two sets
+    //   (tile bit 4 = tgemm ctl[30] / tacc.st ctl[12]), tacc.st fp ctl[31:28] = S-1 tiles as one 64 x 8S block.
+    //   Off: today's RTL; S = 1 commands on an LBATCH build run cycle-identically to it.
+`ifdef VX_CFG_TCU_SEQ_LBATCH
+`ifndef VX_CFG_TCU_SEQ_STF
+    `VX_CFG_TCU_SEQ_LBATCH_requires_VX_CFG_TCU_SEQ_STF
+`endif
+    localparam LB      = 1;
+`ifdef VX_CFG_TCU_SEQ_KX_MAX
+    localparam KX_MAX  = `VX_CFG_TCU_SEQ_KX_MAX;
+`else
+    localparam KX_MAX  = 12288;          // tgemm_isa §3.3 default (7B K = 11008); 6144 covers K <= 6144 in 24 URAM
+`endif
+    localparam NXS     = 16;             // X slots per core
+    localparam NTILE   = 32;             // acc tiles per block (two sets of 16)
+`else
+    localparam LB      = 0;
+    localparam KX_MAX  = KT_MAX;
     localparam NXS     = 8;              // X slots per core
-    localparam NWS     = 4;              // W slots per block
     localparam NTILE   = 16;             // acc tiles per block
+`endif
+    localparam NSET    = NTILE / 16;     // acc tile sets (a multi-slab command stays inside one)
+    localparam XS_W    = `CLOG2(NXS);
+    localparam TL_W    = `CLOG2(NTILE);
+    localparam NWS     = 4;              // W slots per block
     localparam XROWS   = 8;
     localparam WROWS   = 64;
-    localparam CX      = KT_MAX / 64;    // bank entries per row (8 banks x 8 bytes per entry)
-    localparam XD      = NXS * XROWS * CX;
+    localparam CX      = KT_MAX / 64;    // W bank entries per row (8 banks x 8 bytes per entry)
+    localparam CXX     = KX_MAX / 64;    // X bank entries per row
+    localparam XD      = NXS * XROWS * CXX;
     localparam WD      = NWS * WROWS * CX;
     localparam XA_W    = `CLOG2(XD);
     localparam WA_W    = `CLOG2(WD);
-    localparam KB_W    = `CLOG2(KT_MAX + 1);     // byte count / offset within a row
-    localparam KW_W    = `CLOG2(KT_MAX / 4);     // 32-bit word index within a row
-    localparam CH_W    = `CLOG2(KT_MAX / 8);     // chunk index within a row
+    localparam KB_W    = `CLOG2(KT_MAX + 1);     // byte count / offset within a W row (tgemm K, k_off)
+    localparam KBX_W   = `CLOG2(KX_MAX + 1);     // byte count / offset within a loader row (X rows up to KX_MAX)
+    localparam KW_W    = `CLOG2(KX_MAX / 4);     // 32-bit word index within a loader row
+    localparam CH_W    = `CLOG2(KT_MAX / 8);     // chunk index within a W row
+    localparam CHX_W   = `CLOG2(KX_MAX / 8);     // chunk index within an X row
     localparam NLD     = NB + 1;                 // loaders: 0 = X, 1..NB = W of block b-1
     localparam LID_W   = `CLOG2(NLD + 1);        // + the dequant store unit's LSU id (= NLD)
 `ifdef VX_CFG_TCU_SEQ_NO_LDW
@@ -126,13 +154,16 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `else
     localparam HAS_LDW = 1;
 `endif
-`ifdef VX_CFG_TCU_SEQ_STF
+`ifdef VX_CFG_TCU_SEQ_LBATCH
+    localparam NCFG    = 12;                     // + WSCALE, XSCALE, LIMITS (STF) + XKOFF (large batch)
+`elsif VX_CFG_TCU_SEQ_STF
     localparam NCFG    = 11;                     // + WSCALE, XSCALE, LIMITS (tacc.st fp32 dequant, G4)
 `else
     localparam NCFG    = 8;
 `endif
     localparam GEN_W   = 8;
-    localparam ACC_D   = NTILE * 32;             // 32 drained beats per tile
+    localparam SL_W    = 4;                      // slab count - 1 (multi-slab tgemm / tacc.st, LBATCH)
+    localparam ACC_D   = 16 * 32;                // per acc set: 16 tiles x 32 drained beats
     localparam ACC_W   = 2 * 8 * 32;             // one beat: 2 columns x 8 rows x int32
     localparam QD      = 2;                      // engine queue depth (ISA §4)
     localparam LMEM_ROW_W = `VX_CFG_LMEM_LOG_SIZE - 5;
@@ -140,6 +171,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     localparam BK_W    = `UP(`CLOG2(NB));
 
     `STATIC_ASSERT ((KT_MAX % 64) == 0, ("KT_MAX must be a multiple of 64"))
+    `STATIC_ASSERT (((KX_MAX % 64) == 0) && (KX_MAX >= KT_MAX), ("KX_MAX must be a multiple of 64 and >= KT_MAX"))
     `STATIC_ASSERT (NL == 8, ("VX_tcu_seq assumes 8 LSU lanes (32-byte requests)"))
     `STATIC_ASSERT (LSU_WORD_SIZE == 4, ("VX_tcu_seq assumes XLEN 32"))
     `STATIC_ASSERT (`VX_CFG_LMEM_NUM_BANKS == 8, ("VX_tcu_seq assumes a 32-byte LMEM DMA row"))
@@ -201,6 +233,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 `ifdef VX_CFG_TCU_SEQ_STF
     localparam CFG_WSCALE = 8, CFG_XSCALE = 9, CFG_LIMITS = 10;
 `endif
+`ifdef VX_CFG_TCU_SEQ_LBATCH
+    localparam CFG_XKOFF = 11;    // X column offset (bytes, multiple of 64) of tbuf.ldx landing and tgemm X reads
+    wire [CHX_W-1:0] fc_xkoff_ch = CHX_W'(cfg_r[f_wid][CFG_XKOFF] >> 3);
+`else
+    wire [CHX_W-1:0] fc_xkoff_ch = '0;
+`endif
     wire [31:0] fc_kt      = cfg_r[f_wid][CFG_KT];
     wire [31:0] fc_xrows   = cfg_r[f_wid][CFG_XROWS];
     wire [31:0] fc_xstride = cfg_r[f_wid][CFG_XSTRIDE];
@@ -223,17 +261,33 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         gen_ok = ~d[GEN_W-1];
     endfunction
 
+    // slots / tiles covered by a multi-slab command: start .. start + cnt-1 (cnt = 1..16), wrapping in NXS / in the set
+    function automatic logic [NXS-1:0] xslot_mask(input logic [XS_W-1:0] first, input logic [4:0] cnt);
+        for (integer i = 0; i < NXS; ++i)
+            xslot_mask[i] = (5'(XS_W'(32'(i) - 32'(first))) < cnt);
+    endfunction
+    function automatic logic [15:0] tile_mask(input logic [3:0] first, input logic [4:0] cnt);
+        for (integer i = 0; i < 16; ++i)
+            tile_mask[i] = (5'(4'(32'(i) - 32'(first))) < cnt);
+    endfunction
+    // tile index (TL_W bits) of entry i of the set of base tile t
+    function automatic logic [TL_W-1:0] set_tile(input logic [TL_W-1:0] t, input integer i);
+        set_tile = TL_W'(((NSET > 1) ? 32'(t >> 4) * 16 : 32'd0) + 32'(i));
+    endfunction
+
     // ===================================================================================================
     // Engine queue entries
     // ===================================================================================================
     typedef struct packed {
         logic [NW_WIDTH-1:0]   wid;
         logic [31:0]           src;
-        logic [2:0]            slot;
-        logic [3:0]            rows;      // 1..8
-        logic [KB_W-1:0]       kt;
+        logic [XS_W-1:0]       slot;      // first slot (rows r land in slot + r/8, row r % 8)
+        logic [7:0]            rows;      // 1..8 (1..128 LBATCH)
+        logic [KBX_W-1:0]      kt;
+        logic [CHX_W-1:0]      xkoff;     // landing column (chunks)
         logic [31:0]           stride;
-        logic [GEN_W-1:0]      cap;
+        logic [NXS-1:0]        mask;      // slots written
+        logic [NXS-1:0][GEN_W-1:0] cap;   // WAR: x_rd_iss of every slot at accept (only masked ones checked)
     } ldx_cmd_t;
 
     typedef struct packed {
@@ -251,27 +305,42 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         logic [NW_WIDTH-1:0]   wid;
         logic [KB_W-1:0]       k;
         logic [KB_W-1:0]       koff;
-        logic [2:0]            xs;
+        logic [CHX_W-1:0]      xkoff;     // X column offset (chunks)
+        logic [XS_W-1:0]       xs;        // slab 0's X slot
         logic [1:0]            ws;
-        logic [3:0]            tile;
+        logic [TL_W-1:0]       tile;      // slab 0's acc tile
+        logic [SL_W-1:0]       ns;        // slabs - 1
         logic                  accum;
-        logic [GEN_W-1:0]      capx;
+        logic [NXS-1:0]        xmask;     // X slots read
+        logic [15:0]           tmask;     // tiles of the set written
+        logic [NXS-1:0][GEN_W-1:0] capx;  // RAW: x_ld_iss of every slot at accept
         logic [GEN_W-1:0]      capw;
-        logic [GEN_W-1:0]      capa;
+        logic [15:0][GEN_W-1:0] capa;     // WAR: a_st_iss of every tile of the set at accept
     } gemm_cmd_t;
+
+    // one slab of a tgemm in the group buffers / span FIFO (completion events per slab; the command's once)
+    typedef struct packed {
+        logic [NW_WIDTH-1:0]   wid;
+        logic [XS_W-1:0]       xs;
+        logic [1:0]            ws;
+        logic [TL_W-1:0]       tile;
+        logic                  accum;
+        logic                  last;      // the command's last slab
+    } span_t;
 
     typedef struct packed {
         logic [NW_WIDTH-1:0]   wid;
         logic [31:0]           dst;
         logic [31:0]           stride;
-        logic [3:0]            tile;
-        logic [GEN_W-1:0]      cap;
+        logic [TL_W-1:0]       tile;      // first tile
+        logic [SL_W-1:0]       ns;        // tiles - 1 (fp only, LBATCH)
+        logic [15:0][GEN_W-1:0] cap;      // RAW: a_gm_iss of every tile of the set at accept
         logic                  fp;        // tacc.st fp32 dequant to global (VX_CFG_TCU_SEQ_STF)
         logic                  nc;        // fp store bypasses the L1 data cache (ctl bit 10)
         logic [31:0]           wsp;       // &ws[n0]: 64 per-weight-row fp32 scales
         logic [31:0]           xsp;       // &xs[m0]: 8 per-batch-column fp32 scales
         logic [6:0]            nlim;      // valid weight rows 1..64
-        logic [3:0]            mlim;      // valid batch columns 1..8
+        logic [7:0]            mlim;      // valid batch columns 1..8 (1..8*S LBATCH)
     } st_cmd_t;
 
     // ----- queues (2-deep) -----
@@ -362,14 +431,39 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 
     // gemm control word fields
     wire [5:0]  gc_tile_full = f_rs2[5:0];
-    wire [2:0]  gc_xs    = f_rs2[8:6];
     wire [3:0]  gc_ws    = f_rs2[12:9];
     wire [1:0]  gc_mode  = f_rs2[14:13];
     wire        gc_acc   = f_rs2[15];
     wire        gc_ntfy  = f_rs2[16];
-    wire [10:0] gc_koff  = f_rs2[27:17];
     wire [1:0]  sc_mode  = f_rs2[7:6];
     wire        sc_ntfy  = f_rs2[8];
+`ifdef VX_CFG_TCU_SEQ_LBATCH
+    // tgemm: k_off16 [23:17], S-1 [27:24], x_slot bit 3 [29], acc tile bit 4 [30]; tacc.st: tile bit 4 [12], S-1 [31:28];
+    // tbuf.ldx: slot [3:0]
+    wire [XS_W-1:0] gc_xs   = {f_rs2[29], f_rs2[8:6]};
+    wire [10:0]     gc_koff = 11'(f_rs2[23:17]);
+    wire [SL_W-1:0] gc_ns   = f_rs2[27:24];
+    wire [TL_W-1:0] gc_tile = {f_rs2[30], f_rs2[3:0]};
+    wire [SL_W-1:0] sc_ns   = f_rs2[31:28];
+    wire [TL_W-1:0] sc_tile = {f_rs2[12], f_rs2[3:0]};
+    wire [XS_W-1:0] lx_slot0 = f_rs2[3:0];
+    `UNUSED_VAR ({f_rs2[28], f_rs2[31]})
+`else
+    wire [XS_W-1:0] gc_xs   = f_rs2[8:6];
+    wire [10:0]     gc_koff = f_rs2[27:17];
+    wire [SL_W-1:0] gc_ns   = '0;
+    wire [TL_W-1:0] gc_tile = f_rs2[3:0];
+    wire [SL_W-1:0] sc_ns   = '0;
+    wire [TL_W-1:0] sc_tile = f_rs2[3:0];
+    wire [XS_W-1:0] lx_slot0 = f_rs2[2:0];
+    `UNUSED_VAR (f_rs2[31:28])
+`endif
+    // slots / tiles a command covers
+    wire [4:0]      lx_nsl   = 5'((32'(fc_xrows[7:0]) + 32'd7) >> 3);
+    wire [NXS-1:0]  lx_mask  = xslot_mask(lx_slot0, lx_nsl);
+    wire [NXS-1:0]  gc_xmask = xslot_mask(gc_xs, 5'(gc_ns) + 5'd1);
+    wire [15:0]     gc_tmask = tile_mask(gc_tile[3:0], 5'(gc_ns) + 5'd1);
+    wire [15:0]     sc_tmask = tile_mask(sc_tile[3:0], 5'(sc_ns) + 5'd1);
 `ifdef VX_CFG_TCU_SEQ_STF
     wire        sc_fp    = f_rs2[9];
     // ctl bit 10 (with bit 9): the fp32 row stores are uncached posted writes (dcache NC bypass, attr is_addr_io)
@@ -389,11 +483,16 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ~f_rs2[9],
         ("%t: *** %s tacc.st fp32 dequant needs VX_CFG_TCU_SEQ_STF", $time, INSTANCE_ID))
 `endif
-    `UNUSED_VAR ({f_rs2[31:28], gc_tile_full})
+    `UNUSED_VAR (gc_tile_full)
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_GEMM)) || ((gc_mode == 2'd0) && (gc_ws[3:2] == f_gm_blk) && ~gc_ntfy),
         ("%t: *** %s tgemm: unsupported control 0x%0h (v1: n_mode 0, notify 0, w_slot block == acc block)", $time, INSTANCE_ID, f_rs2))
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || ((sc_mode == 2'd0) && ~sc_ntfy),
         ("%t: *** %s tacc.st: unsupported control 0x%0h (v1: n_mode 0, notify 0)", $time, INSTANCE_ID, f_rs2))
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_GEMM)) || (((32'(gc_koff) * 16 + 32'(KB_W'(f_rs1))) <= KT_MAX)
+                     && ((32'(fc_xkoff_ch) * 8 + 32'(gc_koff) * 16 + 32'(KB_W'(f_rs1))) <= KX_MAX)),
+        ("%t: *** %s tgemm: k_off16 %0d + K %0d beyond the W row (%0d) or XKOFF beyond the X row (%0d)", $time, INSTANCE_ID, gc_koff, f_rs1, KT_MAX, KX_MAX))
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_ACCST)) || (sc_ns == '0) || sc_fp,
+        ("%t: *** %s tacc.st: a multi-tile store (ctl[31:28] != 0) needs the fp32 form (ctl bit 9)", $time, INSTANCE_ID))
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_CFG)) || (f_rs1 < 32'(NCFG)),
         ("%t: *** %s tcfg: bad field %0d", $time, INSTANCE_ID, f_rs1))
 `ifndef VX_CFG_TSU_ENABLE
@@ -406,18 +505,20 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // ===================================================================================================
     wire                  ldx_done_ev;
     wire [NW_WIDTH-1:0]   ldx_done_wid;
-    wire [2:0]            ldx_done_slot;
+    wire [NXS-1:0]        ldx_done_mask;
     wire [NB-1:0]         ldw_done_ev;
     wire [NW_WIDTH-1:0]   ldw_done_wid [NB];
     wire [1:0]            ldw_done_slot [NB];
-    wire [NB-1:0]         gm_done_ev;
+    wire [NB-1:0]         gm_done_ev;          // a tgemm finished (its last slab drained)
     wire [NW_WIDTH-1:0]   gm_done_wid [NB];
-    wire [2:0]            gm_done_xs [NB];
     wire [1:0]            gm_done_ws [NB];
-    wire [3:0]            gm_done_tile [NB];
-    wire [NB-1:0]         st_done_ev;
+    wire [NB-1:0]         gm_sl_ev;            // a slab drained (x_rd_done / a_gm_done of its slot / tile)
+    wire [XS_W-1:0]       gm_sl_xs [NB];
+    wire [TL_W-1:0]       gm_sl_tile [NB];
+    wire [NB-1:0]         st_done_ev;          // a tacc.st finished (its last tile)
     wire [NW_WIDTH-1:0]   st_done_wid [NB];
-    wire [3:0]            st_done_tile [NB];
+    wire [NB-1:0]         st_tl_ev;            // one tile of a tacc.st has been read out (a_st_done)
+    wire [TL_W-1:0]       st_tl_tile [NB];
 
     // ===================================================================================================
     // Front state update
@@ -438,6 +539,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 cfg_r[w][CFG_WSCALE]    <= 32'd0;
                 cfg_r[w][CFG_XSCALE]    <= 32'd0;
                 cfg_r[w][CFG_LIMITS]    <= 32'h0000_0840;   // mlim 8, nlim 64
+            `endif
+            `ifdef VX_CFG_TCU_SEQ_LBATCH
+                cfg_r[w][CFG_XKOFF]     <= 32'd0;
             `endif
             end
             wait_v     <= '0;
@@ -512,20 +616,26 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 end
             end
         end else begin
-            // issue side (front)
-            if (f_fire && (f_op == OP_LDX)) x_ld_iss[f_rs2[2:0]] <= x_ld_iss[f_rs2[2:0]] + GEN_W'(1);
+            // issue side (front): every slot / tile a command covers
+            for (integer i = 0; i < NXS; ++i) begin
+                if (f_fire && (f_op == OP_LDX) && lx_mask[i]) x_ld_iss[i] <= x_ld_iss[i] + GEN_W'(1);
+            end
             if (f_fire && (((f_op == OP_LDW) && (HAS_LDW != 0)) || (f_op == OP_LDWS))) w_ld_iss[f_ldw_blk][f_rs2[1:0]] <= w_ld_iss[f_ldw_blk][f_rs2[1:0]] + GEN_W'(1);
             if (f_fire && (f_op == OP_GEMM)) begin
-                x_rd_iss[gc_xs] <= x_rd_iss[gc_xs] + GEN_W'(1);
                 w_rd_iss[f_gm_blk][gc_ws[1:0]] <= w_rd_iss[f_gm_blk][gc_ws[1:0]] + GEN_W'(1);
-                a_gm_iss[f_gm_blk][f_rs2[3:0]] <= a_gm_iss[f_gm_blk][f_rs2[3:0]] + GEN_W'(1);
             end
-            if (f_fire && (f_op == OP_ACCST)) a_st_iss[f_st_blk][f_rs2[3:0]] <= a_st_iss[f_st_blk][f_rs2[3:0]] + GEN_W'(1);
+            for (integer i = 0; i < 16; ++i) begin
+                automatic logic [TL_W-1:0] tg = set_tile(gc_tile, i);
+                automatic logic [TL_W-1:0] ts = set_tile(sc_tile, i);
+                if (f_fire && (f_op == OP_GEMM) && gc_tmask[i]) a_gm_iss[f_gm_blk][tg] <= a_gm_iss[f_gm_blk][tg] + GEN_W'(1);
+                if (f_fire && (f_op == OP_ACCST) && sc_tmask[i]) a_st_iss[f_st_blk][ts] <= a_st_iss[f_st_blk][ts] + GEN_W'(1);
+            end
             // done side (engines)
-            if (ldx_done_ev) x_ld_done[ldx_done_slot] <= x_ld_done[ldx_done_slot] + GEN_W'(1);
             for (integer i = 0; i < NXS; ++i) begin
                 automatic logic [GEN_W-1:0] n = '0;
-                for (integer b = 0; b < NB; ++b) n = n + GEN_W'(gm_done_ev[b] && (gm_done_xs[b] == 3'(i)));
+                for (integer b = 0; b < NB; ++b) n = n + GEN_W'(gm_sl_ev[b] && (gm_sl_xs[b] == XS_W'(i)));
+                if (ldx_done_ev && ldx_done_mask[i]) x_ld_done[i] <= x_ld_done[i] + GEN_W'(1);
+                x_rd_iss[i]  <= x_rd_iss[i] + GEN_W'(f_fire && (f_op == OP_GEMM) && gc_xmask[i]);
                 x_rd_done[i] <= x_rd_done[i] + n;
             end
             for (integer b = 0; b < NB; ++b) begin
@@ -534,11 +644,9 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                         + GEN_W'(ldw_done_ev[b] && (ldw_done_slot[b] == 2'(i)))
                         + GEN_W'(lws_done_ev && (lws_done_blk == 2'(b)) && (lws_done_slot == 2'(i)));
                 end
-                if (gm_done_ev[b]) begin
-                    w_rd_done[b][gm_done_ws[b]]   <= w_rd_done[b][gm_done_ws[b]] + GEN_W'(1);
-                    a_gm_done[b][gm_done_tile[b]] <= a_gm_done[b][gm_done_tile[b]] + GEN_W'(1);
-                end
-                if (st_done_ev[b]) a_st_done[b][st_done_tile[b]] <= a_st_done[b][st_done_tile[b]] + GEN_W'(1);
+                if (gm_done_ev[b]) w_rd_done[b][gm_done_ws[b]] <= w_rd_done[b][gm_done_ws[b]] + GEN_W'(1);
+                if (gm_sl_ev[b])   a_gm_done[b][gm_sl_tile[b]] <= a_gm_done[b][gm_sl_tile[b]] + GEN_W'(1);
+                if (st_tl_ev[b])   a_st_done[b][st_tl_tile[b]] <= a_st_done[b][st_tl_tile[b]] + GEN_W'(1);
             end
         end
     end
@@ -550,11 +658,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     always_comb begin
         f_ldx.wid    = f_wid;
         f_ldx.src    = f_rs1;
-        f_ldx.slot   = f_rs2[2:0];
-        f_ldx.rows   = 4'(fc_xrows);
-        f_ldx.kt     = KB_W'(fc_kt);
+        f_ldx.slot   = lx_slot0;
+        f_ldx.rows   = 8'(fc_xrows);
+        f_ldx.kt     = KBX_W'(fc_kt);
+        f_ldx.xkoff  = fc_xkoff_ch;
         f_ldx.stride = fc_xstride;
-        f_ldx.cap    = x_rd_iss[f_rs2[2:0]];
+        f_ldx.mask   = lx_mask;
+        for (integer i = 0; i < NXS; ++i) f_ldx.cap[i] = x_rd_iss[i];
     end
     ldw_cmd_t f_ldw;
     always_comb begin
@@ -572,34 +682,41 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         f_gm.wid   = f_wid;
         f_gm.k     = KB_W'(f_rs1);
         f_gm.koff  = KB_W'({gc_koff, 4'b0});
+        f_gm.xkoff = fc_xkoff_ch;
         f_gm.xs    = gc_xs;
         f_gm.ws    = gc_ws[1:0];
-        f_gm.tile  = f_rs2[3:0];
+        f_gm.tile  = gc_tile;
+        f_gm.ns    = gc_ns;
         f_gm.accum = gc_acc;
-        f_gm.capx  = x_ld_iss[gc_xs];
+        f_gm.xmask = gc_xmask;
+        f_gm.tmask = gc_tmask;
+        for (integer i = 0; i < NXS; ++i) f_gm.capx[i] = x_ld_iss[i];
         f_gm.capw  = w_ld_iss[f_gm_blk][gc_ws[1:0]];
-        f_gm.capa  = a_st_iss[f_gm_blk][f_rs2[3:0]];
+        for (integer i = 0; i < 16; ++i) f_gm.capa[i] = a_st_iss[f_gm_blk][set_tile(gc_tile, i)];
     end
     st_cmd_t f_st;
     always_comb begin
         f_st.wid    = f_wid;
         f_st.dst    = f_rs1;
         f_st.stride = (fc_accstr == 32'd0) ? 32'd256 : fc_accstr;
-        f_st.tile   = f_rs2[3:0];
-        f_st.cap    = a_gm_iss[f_st_blk][f_rs2[3:0]];
+        f_st.tile   = sc_tile;
+        f_st.ns     = sc_ns;
+        for (integer i = 0; i < 16; ++i) f_st.cap[i] = a_gm_iss[f_st_blk][set_tile(sc_tile, i)];
         f_st.fp     = sc_fp;
         f_st.nc     = sc_nc;
     `ifdef VX_CFG_TCU_SEQ_STF
         f_st.wsp    = cfg_r[f_wid][CFG_WSCALE];
         f_st.xsp    = cfg_r[f_wid][CFG_XSCALE];
         f_st.nlim   = 7'(cfg_r[f_wid][CFG_LIMITS][6:0]);
-        f_st.mlim   = 4'(cfg_r[f_wid][CFG_LIMITS][11:8]);
+        f_st.mlim   = (LB != 0) ? 8'(cfg_r[f_wid][CFG_LIMITS][15:8]) : 8'(cfg_r[f_wid][CFG_LIMITS][11:8]);
     `else
         f_st.wsp    = '0; f_st.xsp = '0; f_st.nlim = '0; f_st.mlim = '0;
     `endif
     end
-    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_LDX)) || ((fc_kt[3:0] == 4'd0) && (fc_kt <= 32'(KT_MAX)) && (fc_xrows >= 32'd1) && (fc_xrows <= 32'd8) && (f_rs1[1:0] == 2'd0) && (fc_xstride[1:0] == 2'd0)),
-        ("%t: *** %s tbuf.ldx: illegal (src=0x%0h kt=%0d rows=%0d stride=%0d)", $time, INSTANCE_ID, f_rs1, fc_kt, fc_xrows, fc_xstride))
+    `RUNTIME_ASSERT(~(f_fire && (f_op == OP_LDX)) || ((fc_kt[3:0] == 4'd0) && (fc_kt <= 32'(KT_MAX)) && ((32'(fc_xkoff_ch) * 8 + fc_kt) <= 32'(KX_MAX)) && (fc_xrows >= 32'd1)
+                     && (fc_xrows <= 32'(XROWS * NXS)) && ((LB != 0) || (fc_xrows <= 32'd8)) && (f_rs1[1:0] == 2'd0) && (fc_xstride[1:0] == 2'd0)
+                     && (fc_xkoff_ch[2:0] == 3'd0)),
+        ("%t: *** %s tbuf.ldx: illegal (src=0x%0h kt=%0d rows=%0d stride=%0d xkoff=%0d)", $time, INSTANCE_ID, f_rs1, fc_kt, fc_xrows, fc_xstride, 32'(fc_xkoff_ch) * 8))
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_LDW)) || ((fc_kt[3:0] == 4'd0) && (fc_kt <= 32'(KT_MAX)) && (fc_wrows >= 32'd1) && (fc_wrows <= 32'd64) && (f_rs1[1:0] == 2'd0) && (fc_wstride[1:0] == 2'd0)),
         ("%t: *** %s tbuf.ldw: illegal (src=0x%0h kt=%0d rows=%0d stride=%0d; v1: rows <= 64)", $time, INSTANCE_ID, f_rs1, fc_kt, fc_wrows, fc_wstride))
     `RUNTIME_ASSERT(~(f_fire && (f_op == OP_LDW) && (HAS_LDW == 0)),
@@ -690,16 +807,29 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     logic                  xb_re;
     logic [7:0][XA_W-1:0]  xb_ra;
     logic [7:0][63:0]      xb_rd;
+    // (LBATCH: 16 slots x 8 rows x KX_MAX bytes = 8 banks of XD 64-bit entries in URAM: KX_MAX 12288 -> 6 URAM per bank)
     for (genvar bk = 0; bk < 8; ++bk) begin : g_xbank
-        (* ram_style = "block" *) reg [63:0] mem [XD];
         reg [63:0] rd_r;
-        always_ff @(posedge clk) begin
-            if (xb_we[bk]) begin
-                for (integer j = 0; j < 8; ++j) begin
-                    if (xb_wbe[bk][j]) mem[xb_wa[bk]][j*8 +: 8] <= xb_wd[bk][j*8 +: 8];
+        if (LB != 0) begin : g_u
+            (* ram_style = "ultra" *) reg [63:0] mem [XD];
+            always_ff @(posedge clk) begin
+                if (xb_we[bk]) begin
+                    for (integer j = 0; j < 8; ++j) begin
+                        if (xb_wbe[bk][j]) mem[xb_wa[bk]][j*8 +: 8] <= xb_wd[bk][j*8 +: 8];
+                    end
                 end
+                if (xb_re) rd_r <= mem[xb_ra[bk]];
             end
-            if (xb_re) rd_r <= mem[xb_ra[bk]];
+        end else begin : g_b
+            (* ram_style = "block" *) reg [63:0] mem [XD];
+            always_ff @(posedge clk) begin
+                if (xb_we[bk]) begin
+                    for (integer j = 0; j < 8; ++j) begin
+                        if (xb_wbe[bk][j]) mem[xb_wa[bk]][j*8 +: 8] <= xb_wd[bk][j*8 +: 8];
+                    end
+                end
+                if (xb_re) rd_r <= mem[xb_ra[bk]];
+            end
         end
         assign xb_rd[bk] = rd_r;
     end
@@ -893,7 +1023,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         end
     end
 
-    reg [3:0] x_rows_r [NXS];
+    reg [3:0] x_rows_r [NXS];   // loaded rows per X slot (0..8)
     reg [6:0] w_rows_r [NB][NWS];
 
     // ===================================================================================================
@@ -915,7 +1045,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [NLD-1:0]           ld_act;
     wire [NLD-1:0]           ld_reqs_done;
     wire [7:0]               ld_row  [NLD];   // X: m, W row-major: n, W simt: n0
-    wire [KB_W-1:0]          ld_k    [NLD];   // byte offset (row-major) or chunk*8 (simt)
+    wire [KBX_W-1:0]         ld_k    [NLD];   // byte offset (row-major) or chunk*8 (simt)
     // Loader line origin (default): src + row*stride (row-major) or src + chunk*stride (SIMT8), kept incrementally
     // (+stride when the strided index advances), so the request address needs no row x stride multiply (2-core /
     // 1-core post-place 175 MHz critical path). Opt-out: -DVX_CFG_TCU_SEQ_LDADDR_MUL (the multiply).
@@ -924,7 +1054,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // current command per loader
     wire [31:0]       lc_src    [NLD];
     wire [7:0]        lc_rows   [NLD];
-    wire [KB_W-1:0]   lc_kt     [NLD];
+    wire [KBX_W-1:0]  lc_kt     [NLD];
     wire              lc_layout [NLD];
     wire [31:0]       lc_stride [NLD];
     wire              lc_ready  [NLD];   // command present and dependencies met
@@ -935,13 +1065,19 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     assign lc_kt[0]     = lx_head.kt;
     assign lc_layout[0] = 1'b0;
     assign lc_stride[0] = lx_head.stride;
-    assign lc_ready[0]  = (ldx_cnt != 0) && gen_ok(x_rd_done[lx_head.slot], lx_head.cap);
+    logic lx_war_ok;
+    always_comb begin
+        lx_war_ok = 1'b1;
+        for (integer i = 0; i < NXS; ++i)
+            if (lx_head.mask[i] && ~gen_ok(x_rd_done[i], lx_head.cap[i])) lx_war_ok = 1'b0;
+    end
+    assign lc_ready[0]  = (ldx_cnt != 0) && lx_war_ok;
     ldw_cmd_t lw_head [NB];
     for (genvar b = 0; b < NB; ++b) begin : g_lw_head
         assign lw_head[b]       = ldw_q[b][ldw_rp[b]];
         assign lc_src[b+1]      = lw_head[b].src;
         assign lc_rows[b+1]     = 8'(lw_head[b].rows);
-        assign lc_kt[b+1]       = lw_head[b].kt;
+        assign lc_kt[b+1]       = KBX_W'(lw_head[b].kt);
         assign lc_layout[b+1]   = lw_head[b].layout;
         assign lc_stride[b+1]   = lw_head[b].stride;
         assign lc_ready[b+1]    = (HAS_LDW != 0) && (ldw_cnt[b] != 0) && gen_ok(w_rd_done[b][lw_head[b].slot], lw_head[b].cap);
@@ -1100,7 +1236,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     for (genvar l = 0; l < NLD; ++l) begin : g_ld_seq
         reg             act_r, reqs_done_r;
         reg [7:0]       row_r;
-        reg [KB_W-1:0]  k_r;
+        reg [KBX_W-1:0] k_r;
         reg [31:0]      words_exp_r, words_got_r;
         reg [31:0]      lo_r;
         assign ld_lo[l] = lo_r;
@@ -1139,7 +1275,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                             if ((32'(row_r) + 32'd4) >= 32'(lc_rows[l])) begin
                                 row_r <= '0;
                                 if ((32'(k_r) + 32'd8) >= 32'(lc_kt[l])) reqs_done_r <= 1'b1;
-                                k_r <= k_r + KB_W'(8);
+                                k_r <= k_r + KBX_W'(8);
                                 lo_r <= lo_r + lc_stride[l];
                             end else begin
                                 row_r <= row_r + 8'd4;
@@ -1151,7 +1287,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                                 row_r <= row_r + 8'd1;
                                 lo_r <= lo_r + lc_stride[l];
                             end else begin
-                                k_r <= k_r + KB_W'(32);
+                                k_r <= k_r + KBX_W'(32);
                             end
                         end
                     end
@@ -1167,33 +1303,34 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     end
 
     // response -> bank writes. Lane pair p = (2p, 2p+1) shares one 64-bit chunk.
-    wire [2:0] lx_slot = lx_head.slot;
     always_comb begin
         xb_we = '0; xb_wa = '0; xb_wd = '0; xb_wbe = '0;
         wb_we = '0; wb_wa = '0; wb_wd = '0; wb_wbe = '0;
         for (integer p = 0; p < 4; ++p) begin
             automatic logic [1:0]  m2 = lrsp_data.mask[2*p +: 2];
             automatic logic [7:0]  row;
-            automatic logic [CH_W-1:0] ch;
+            automatic logic [CHX_W-1:0] ch;
             automatic logic [63:0] d;
             automatic logic [7:0]  be;
             if (rsp_tag.lid == LID_W'(0)) begin
                 row = rsp_tag.row;
-                ch  = CH_W'((32'(rsp_tag.kw) + 32'(2 * p)) >> 1);
+                ch  = CHX_W'(((32'(rsp_tag.kw) + 32'(2 * p)) >> 1) + 32'(lx_head.xkoff));
             end else if ((HAS_LDW != 0) && lc_layout[rsp_is_dq ? LID_W'(0) : rsp_tag.lid]) begin
                 row = rsp_tag.row + 8'(p);
-                ch  = CH_W'(32'(rsp_tag.kw) >> 1);
+                ch  = CHX_W'(32'(rsp_tag.kw) >> 1);
             end else begin
                 row = rsp_tag.row;
-                ch  = CH_W'((32'(rsp_tag.kw) + 32'(2 * p)) >> 1);
+                ch  = CHX_W'((32'(rsp_tag.kw) + 32'(2 * p)) >> 1);
             end
             d  = {lrsp_data.data[2*p+1], lrsp_data.data[2*p]};
             be = {{4{m2[1]}}, {4{m2[0]}}};
             if (rsp_fire && (m2 != 2'b00)) begin
                 if (rsp_tag.lid == LID_W'(0)) begin
-                    automatic logic [2:0] bk = 3'(32'(row) + 32'(ch));
+                    // loader row r (0..127) -> slot (first + r/8) mod NXS, row r % 8
+                    automatic logic [2:0] bk = 3'(32'(row[2:0]) + 32'(ch));
+                    automatic logic [XS_W-1:0] xsl = XS_W'(32'(lx_head.slot) + 32'(row >> 3));
                     xb_we[bk]  = 1'b1;
-                    xb_wa[bk]  = XA_W'((32'(lx_slot) * XROWS + 32'(row)) * CX + (32'(ch) >> 3));
+                    xb_wa[bk]  = XA_W'((32'(xsl) * XROWS + 32'(row[2:0])) * CXX + (32'(ch) >> 3));
                     xb_wd[bk]  = d;
                     xb_wbe[bk] = be;
                 end else begin
@@ -1241,7 +1378,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     assign ldx_pop       = ld_finish[0];
     assign ldx_done_ev   = ld_finish[0];
     assign ldx_done_wid  = lx_head.wid;
-    assign ldx_done_slot = lx_head.slot;
+    assign ldx_done_mask = lx_head.mask;
     for (genvar b = 0; b < NB; ++b) begin : g_ldw_done
         assign ldw_pop[b]       = ld_finish[b+1];
         assign ldw_done_ev[b]   = ld_finish[b+1];
@@ -1253,7 +1390,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             for (integer i = 0; i < NXS; ++i) x_rows_r[i] <= '0;
             for (integer b = 0; b < NB; ++b) for (integer i = 0; i < NWS; ++i) w_rows_r[b][i] <= '0;
         end else begin
-            if (ld_start[0]) x_rows_r[lx_head.slot] <= lx_head.rows;
+            // slot j of the load (j = 0 .. rows/8) holds min(8, rows - 8j) rows
+            for (integer i = 0; i < NXS; ++i) begin
+                automatic logic [XS_W-1:0] j = XS_W'(32'(i) - 32'(lx_head.slot));
+                automatic logic [8:0] rem = 9'(lx_head.rows) - 9'(32'(j) * 8);
+                if (ld_start[0] && lx_head.mask[i]) x_rows_r[i] <= (rem >= 9'd8) ? 4'd8 : 4'(rem);
+            end
             for (integer b = 0; b < NB; ++b) begin
                 if (ld_start[b+1]) w_rows_r[b][lw_head[b].slot] <= lw_head[b].rows;
             end
@@ -1272,8 +1414,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     // ===================================================================================================
     wire [NB-1:0]      xr_req;
     wire [NB-1:0]      xr_gnt;
-    wire [2:0]         xr_slot [NB];
-    wire [CH_W-1:0]    xr_ch   [NB];
+    wire [XS_W-1:0]    xr_slot [NB];
+    wire [CHX_W-1:0]   xr_ch   [NB];
     reg  [BK_W-1:0]    xr_rr_r;
     logic [BK_W-1:0]   xr_sel;
     logic              xr_any;
@@ -1299,13 +1441,13 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     always_comb begin
         for (integer bk = 0; bk < 8; ++bk) begin
             automatic logic [2:0] m = 3'(bk - 32'(xr_ch[xr_sel]));
-            xb_ra[bk] = XA_W'((32'(xr_slot[xr_sel]) * XROWS + 32'(m)) * CX + (32'(xr_ch[xr_sel]) >> 3));
+            xb_ra[bk] = XA_W'((32'(xr_slot[xr_sel]) * XROWS + 32'(m)) * CXX + (32'(xr_ch[xr_sel]) >> 3));
         end
     end
     reg [BK_W-1:0] xr_sel_d;
     reg            xr_any_d;
-    reg [CH_W-1:0] xr_ch_d;
-    reg [2:0]      xr_slot_d;
+    reg [CHX_W-1:0] xr_ch_d;
+    reg [XS_W-1:0]  xr_slot_d;
     always_ff @(posedge clk) begin
         if (reset) begin
             xr_any_d <= 1'b0;
@@ -1360,6 +1502,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire                 dq_own_v;
     wire [BK_W-1:0]      dq_own;
     wire                 dq_beat_space;
+    st_cmd_t             dq_sub [NB];     // block b's store head as the unit runs it (its current tile, LBATCH)
 
     for (genvar b = 0; b < NB; ++b) begin : g_blk
         // ------------------------------------------------ MAC fill
@@ -1372,21 +1515,32 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         wire gh_w_done = gen_ok(w_ld_done[b][gh.ws], gh.capw);
         wire gh_w_strm = ((gh.capw - w_ld_done[b][gh.ws]) == GEN_W'(1)) && (lws_cnt[b][gh.ws] != 2'd0)
                        && trk_v[b] && (trk_slot[b] == gh.ws);
-        wire gh_ok = gh_v && gen_ok(x_ld_done[gh.xs], gh.capx) && (gh_w_done || gh_w_strm)
-                          && gen_ok(a_st_done[b][gh.tile], gh.capa);
+        // a multi-slab tgemm starts once every X slot it reads is loaded and every acc tile it writes is free
+        logic gh_x_ok, gh_a_ok;
+        always_comb begin
+            gh_x_ok = 1'b1;
+            for (integer i = 0; i < NXS; ++i)
+                if (gh.xmask[i] && ~gen_ok(x_ld_done[i], gh.capx[i])) gh_x_ok = 1'b0;
+            gh_a_ok = 1'b1;
+            for (integer i = 0; i < 16; ++i)
+                if (gh.tmask[i] && ~gen_ok(a_st_done[b][set_tile(gh.tile, i)], gh.capa[i])) gh_a_ok = 1'b0;
+        end
+        wire gh_ok = gh_v && gh_x_ok && (gh_w_done || gh_w_strm) && gh_a_ok;
 
         // group buffers
         reg  [1:0]             gb_v;
         reg  [7:0][63:0]       gb_x  [2];
         reg  [63:0]            gb_w  [2][WROWS];
         reg  [1:0]             gb_first, gb_last;
-        gemm_cmd_t             gb_cmd [2];
+        span_t                 gb_cmd [2];
 
         reg                    fl_act;      // filling the current command
         reg  [KB_W-1:0]        fl_g;        // group index (bytes / 8)
         reg  [3:0]             fl_t;        // 0..7 W read step, 8 = X/W reads done
         reg                    fl_buf;
         reg                    fl_xdone;
+        reg  [SL_W-1:0]        fl_s;        // slab: X slot gh.xs + fl_s, acc tile gh.tile + fl_s (the W slot is stationary)
+        wire                   fl_slab_last = (fl_s == gh.ns);
         wire [KB_W-1:0]        fl_groups = KB_W'(32'(gh.k) >> 3);
         wire [CH_W-1:0]        fl_ch     = CH_W'((32'(gh.koff) >> 3) + 32'(fl_g));
         // the group's W chunk has landed (whole slot loaded, or k-group fl_ch / 8 below the landed watermark)
@@ -1394,8 +1548,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         wire                   fl_can    = fl_act && ~gb_v[fl_buf] && fl_w_av;
 
         assign xr_req[b]  = fl_can && ~fl_xdone;
-        assign xr_slot[b] = gh.xs;
-        assign xr_ch[b]   = fl_ch;
+        assign xr_slot[b] = XS_W'(32'(gh.xs) + 32'(fl_s));
+        assign xr_ch[b]   = CHX_W'(32'(gh.xkoff) + 32'(fl_ch));
 
         // W reads: step t reads column n = 8t + ((bk - c) mod 8) from bank bk
         wire w_rd = fl_can && (fl_t < 4'd8);
@@ -1432,6 +1586,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 fl_t     <= '0;
                 fl_buf   <= 1'b0;
                 fl_xdone <= 1'b0;
+                fl_s     <= '0;
                 w_rd_d   <= 1'b0;
                 fl_last_step_d <= 1'b0;
             end else begin
@@ -1443,6 +1598,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                         fl_g     <= '0;
                         fl_t     <= '0;
                         fl_xdone <= 1'b0;
+                        fl_s     <= '0;
                     end
                 end else begin
                     if (xr_gnt[b]) fl_xdone <= 1'b1;
@@ -1452,9 +1608,17 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                             fl_xdone <= 1'b0;
                             fl_buf   <= ~fl_buf;
                             if ((32'(fl_g) + 32'd1) >= 32'(fl_groups)) begin
-                                fl_act <= 1'b0;
+                                // end of a slab: the next one follows without leaving the fill (no queue pop)
+                                if (fl_slab_last) begin
+                                    fl_act <= 1'b0;
+                                    fl_g   <= fl_g + KB_W'(1);
+                                end else begin
+                                    fl_s   <= fl_s + SL_W'(1);
+                                    fl_g   <= '0;
+                                end
+                            end else begin
+                                fl_g <= fl_g + KB_W'(1);
                             end
-                            fl_g <= fl_g + KB_W'(1);
                         end else begin
                             fl_t <= fl_t + 4'd1;
                         end
@@ -1469,10 +1633,16 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             fl_last_g_d  <= ((32'(fl_g) + 32'd1) >= 32'(fl_groups));
         end
         // the command leaves the queue when its last group's reads have been issued
-        assign gm_pop[b] = fl_act && step_adv && (fl_t == 4'd7) && ((32'(fl_g) + 32'd1) >= 32'(fl_groups));
-        gemm_cmd_t gh_d;
+        assign gm_pop[b] = fl_act && step_adv && (fl_t == 4'd7) && ((32'(fl_g) + 32'd1) >= 32'(fl_groups)) && fl_slab_last;
+        // the slab being read (captured with the group's last read step, as the group buffer flags)
+        span_t gh_d;
         always_ff @(posedge clk) begin
-            gh_d <= gh;
+            gh_d.wid   <= gh.wid;
+            gh_d.xs    <= XS_W'(32'(gh.xs) + 32'(fl_s));
+            gh_d.ws    <= gh.ws;
+            gh_d.tile  <= TL_W'(32'(gh.tile >> 4) * 16 + 32'(4'(32'(gh.tile[3:0]) + 32'(fl_s))));
+            gh_d.accum <= gh.accum;
+            gh_d.last  <= fl_slab_last;
         end
 
         // de-skewed W read: w_rot[o] = the column of offset o (bank (o + c) mod 8)
@@ -1522,7 +1692,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 
         // span metadata FIFO (pushed on a span's first beat, popped on its last drained beat)
         localparam SQ = 4;
-        gemm_cmd_t sp_q [SQ];
+        span_t     sp_q [SQ];
         reg [2:0]  sp_cnt;
         reg [1:0]  sp_wp, sp_rp;
         wire       sp_full = (sp_cnt == 3'(SQ));
@@ -1579,42 +1749,56 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         );
 
         // ------------------------------------------------ accumulator tiles + drain RMW
+        // One physical array per tile set (LBATCH: tiles 0-15 / 16-31), each with its own read port, so the store
+        // engine reads one set while the drain read-modify-writes the other; within a set the drain has priority.
         localparam ACC_A_W = `CLOG2(ACC_D);
-        logic               acc_we;
+        logic [NSET-1:0]    acc_we_s, acc_re_s;
         logic [ACC_A_W-1:0] acc_wa;
         logic [ACC_W-1:0]   acc_wd;
-        logic               acc_re;
-        logic [ACC_A_W-1:0] acc_ra;
-        reg   [ACC_W-1:0]   acc_rd;
-        (* ram_style = "ultra" *) reg [ACC_W-1:0] acc_mem [ACC_D];
-        always_ff @(posedge clk) begin
-            if (acc_we) acc_mem[acc_wa] <= acc_wd;
-            if (acc_re) acc_rd <= acc_mem[acc_ra];
+        logic [ACC_A_W-1:0] acc_ra_s [NSET];
+        reg   [ACC_W-1:0]   acc_rd_s [NSET];
+        for (genvar q = 0; q < NSET; ++q) begin : g_acc
+            (* ram_style = "ultra" *) reg [ACC_W-1:0] acc_mem [ACC_D];
+            always_ff @(posedge clk) begin
+                if (acc_we_s[q]) acc_mem[acc_wa] <= acc_wd;
+                if (acc_re_s[q]) acc_rd_s[q] <= acc_mem[acc_ra_s[q]];
+            end
         end
 
-        gemm_cmd_t sp_head;
+        span_t sp_head;
         assign sp_head = sp_q[sp_rp];
         `UNUSED_VAR (sp_head)
-        wire [ACC_A_W-1:0] dr_addr = ACC_A_W'(32'(sp_head.tile) * 32 + 32'(mac_out_col));
+        wire [ACC_A_W-1:0] dr_addr = ACC_A_W'(32'(sp_head.tile[3:0]) * 32 + 32'(mac_out_col));
+        wire               dr_set  = (NSET > 1) && sp_head.tile[TL_W-1];
         reg  dr_rd_pend;      // accumulate: read issued last cycle for the presented beat
         wire dr_need_rd = sp_head.accum;
         wire dr_rd_issue = mac_out_valid && dr_need_rd && ~dr_rd_pend;
         assign mac_out_ready = mac_out_valid && (~dr_need_rd || dr_rd_pend);
         wire dr_fire = mac_out_valid && mac_out_ready;
 
-        // store engine read requests (lower priority than the drain)
+        // store engine read requests (lower priority than the drain in the same set)
         wire               st_rd_req;
         wire [ACC_A_W-1:0] st_rd_addr;
-        wire               st_rd_gnt = st_rd_req && ~dr_rd_issue;
+        wire               st_set;
+        wire               st_rd_gnt = st_rd_req && ~(dr_rd_issue && (dr_set == st_set));
+        reg                st_set_d;
+        always_ff @(posedge clk) begin
+            if (st_rd_gnt) st_set_d <= st_set;
+        end
+        wire [ACC_W-1:0]   acc_rd_dr = acc_rd_s[(NSET > 1) ? 32'(dr_set) : 0];
+        wire [ACC_W-1:0]   acc_rd    = acc_rd_s[(NSET > 1) ? 32'(st_set_d) : 0];   // store engine's read data
 
-        assign acc_re = dr_rd_issue || st_rd_gnt;
-        assign acc_ra = dr_rd_issue ? dr_addr : st_rd_addr;
-        assign acc_we = dr_fire;
+        for (genvar q = 0; q < NSET; ++q) begin : g_acc_port
+            wire dr_here = (dr_set == 1'(q));
+            assign acc_re_s[q] = (dr_rd_issue && dr_here) || (st_rd_gnt && (st_set == 1'(q)));
+            assign acc_ra_s[q] = (dr_rd_issue && dr_here) ? dr_addr : st_rd_addr;
+            assign acc_we_s[q] = dr_fire && dr_here;
+        end
         assign acc_wa = dr_addr;
         always_comb begin
             for (integer j = 0; j < 2; ++j) begin
                 for (integer r = 0; r < 8; ++r) begin
-                    automatic logic [31:0] old = dr_need_rd ? acc_rd[(j*8 + r)*32 +: 32] : 32'd0;
+                    automatic logic [31:0] old = dr_need_rd ? acc_rd_dr[(j*8 + r)*32 +: 32] : 32'd0;
                     acc_wd[(j*8 + r)*32 +: 32] = old + mac_out_data[j][r];
                 end
             end
@@ -1641,17 +1825,35 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         end
         `RUNTIME_ASSERT(~mac_out_valid || (sp_cnt != 0), ("%t: *** %s blk%0d: drained beat without span", $time, INSTANCE_ID, b))
 
-        assign gm_done_ev[b]   = sp_pop;
+        assign gm_sl_ev[b]     = sp_pop;
+        assign gm_sl_xs[b]     = sp_head.xs;
+        assign gm_sl_tile[b]   = sp_head.tile;
+        assign gm_done_ev[b]   = sp_pop && sp_head.last;
         assign gm_done_wid[b]  = sp_head.wid;
-        assign gm_done_xs[b]   = sp_head.xs;
         assign gm_done_ws[b]   = sp_head.ws;
-        assign gm_done_tile[b] = sp_head.tile;
 
         // ------------------------------------------------ store engine (tacc.st)
         st_cmd_t sh;
         `UNUSED_VAR (sh)   // the dequant fields are read by the store unit from st_q
         assign sh = st_q[b][st_rp[b]];
-        wire sh_ok = (st_cnt[b] != 0) && gen_ok(a_gm_done[b][sh.tile], sh.cap);
+        // tile so_s of the command (LBATCH fp: tiles t .. t+S-1 of one set, C columns 8s .. 8s+7); one at a time
+        reg  [SL_W-1:0] so_s;
+        wire [3:0]      so_ti   = 4'(32'(sh.tile[3:0]) + 32'(so_s));
+        wire [TL_W-1:0] so_tl   = TL_W'(32'(sh.tile >> 4) * 16 + 32'(so_ti));
+        wire            so_last = (so_s == sh.ns);
+        wire [8:0]      so_mrem = 9'(sh.mlim) - 9'(32'(so_s) * 8);       // batch columns left from tile so_s on
+        wire            so_skip = (so_s != '0) && (so_mrem[8] || (so_mrem == 9'd0));   // beyond mlim: nothing to store
+        assign st_set = (NSET > 1) && so_tl[TL_W-1];
+        always_comb begin
+            dq_sub[b]      = sh;
+            dq_sub[b].tile = so_tl;
+            dq_sub[b].dst  = sh.dst + 32'(so_s) * 32;
+            dq_sub[b].xsp  = sh.xsp + 32'(so_s) * 32;
+            dq_sub[b].mlim = (so_mrem >= 9'd8) ? 8'd8 : 8'(so_mrem);
+            if ((so_s == '0) && (sh.ns == '0)) dq_sub[b].mlim = sh.mlim;   // S = 1: as today (checked by the unit)
+        end
+        wire sh_ok = (st_cnt[b] != 0) && gen_ok(a_gm_done[b][so_tl], sh.cap[so_ti]);
+        wire so_tile_done;
 
         // phases: 0 idle, 1 read 8 beats of quarter q, 2 write 16 row chunks, 3 read-back, 4 wait rsp
         reg [2:0]  so_ph;
@@ -1667,8 +1869,8 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         reg  [5:0] so_bi;
         wire so_fp_rd = (so_ph == 3'd5) && dq_own_v && (dq_own == BK_W'(b)) && (so_bi < 6'd32) && dq_beat_space;
         assign st_rd_req  = ((so_ph == 3'd1) && (so_i < 4'd8)) || so_fp_rd;
-        assign st_rd_addr = (so_ph == 3'd5) ? ACC_A_W'(32'(sh.tile) * 32 + 32'(so_bi))
-                                            : ACC_A_W'(32'(sh.tile) * 32 + 32'(so_q) * 8 + 32'(so_i));
+        assign st_rd_addr = (so_ph == 3'd5) ? ACC_A_W'(32'(so_ti) * 32 + 32'(so_bi))
+                                            : ACC_A_W'(32'(so_ti) * 32 + 32'(so_q) * 8 + 32'(so_i));
         assign dqs_want[b] = (so_ph == 3'd5);
         assign dqb_rd[b]   = st_rd_gnt && (so_ph == 3'd5);
         assign dqb_data[b] = acc_rd;
@@ -1732,10 +1934,12 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 so_i    <= '0;
                 so_half <= 1'b0;
                 so_rd_d <= 1'b0;
+                so_s    <= '0;
             end else begin
                 so_rd_d <= st_rd_gnt;
+                if (so_tile_done) so_s <= so_last ? SL_W'(0) : so_s + SL_W'(1);
                 case (so_ph)
-                3'd0: if (sh_ok) begin
+                3'd0: if (sh_ok && ~so_skip) begin
                     so_ph <= sh.fp ? 3'd5 : 3'd1; so_q <= '0; so_i <= '0; so_bi <= '0;
                 end
                 3'd1: begin
@@ -1774,19 +1978,22 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             if (so_rd_d) so_buf[so_rd_i_d] <= acc_rd;
         end
         `UNUSED_VAR (so_rd_i_d)
-        assign st_pop[b]       = ((so_ph == 3'd4) && dq_rsp[b]) || ((so_ph == 3'd5) && dqs_done[b]);
+        assign so_tile_done    = ((so_ph == 3'd4) && dq_rsp[b]) || ((so_ph == 3'd5) && dqs_done[b])
+                              || ((so_ph == 3'd0) && sh_ok && so_skip);
+        assign st_pop[b]       = so_tile_done && so_last;
         assign st_done_ev[b]   = st_pop[b];
         assign st_done_wid[b]  = sh.wid;
-        assign st_done_tile[b] = sh.tile;
+        assign st_tl_ev[b]     = so_tile_done;
+        assign st_tl_tile[b]   = so_tl;
 
         assign perf_blk_busy[b]  = mac_in_fire;
         assign perf_blk_wait[b]  = gh_v && ~gh_ok && ~fl_act;
         assign perf_blk_drain[b] = dr_fire;
         assign perf_blk_lwait[b] = fl_act && ~gb_v[fl_buf] && ~fl_w_av;
         assign perf_blk_early[b] = ~fl_act && gh_ok && ~gh_w_done;
-        assign perf_blk_wx[b]    = perf_blk_wait[b] && ~gen_ok(x_ld_done[gh.xs], gh.capx);
+        assign perf_blk_wx[b]    = perf_blk_wait[b] && ~gh_x_ok;
         assign perf_blk_ww[b]    = perf_blk_wait[b] && ~(gh_w_done || gh_w_strm);
-        assign perf_blk_wa[b]    = perf_blk_wait[b] && ~gen_ok(a_st_done[b][gh.tile], gh.capa);
+        assign perf_blk_wa[b]    = perf_blk_wait[b] && ~gh_a_ok;
         assign acb_exec[b]  = fl_act || (|gb_v) || (sp_cnt != 0);
         assign acb_qwait[b] = ~acb_exec[b] && gh_v;
         assign acb_st[b]    = ~acb_exec[b] && ~gh_v && ((so_ph != 3'd0) || (st_cnt[b] != '0));
@@ -1853,7 +2060,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     logic [7:0] dq_kmask;
     always_comb begin
         for (integer l = 0; l < 8; ++l)
-            dq_kmask[l] = (dq_k == 4'd8) ? (4'(l) < cx_cmd[dq_fc].mlim) : ((32'(dq_k8) + l) < 32'(cx_cmd[dq_fc].nlim));
+            dq_kmask[l] = (dq_k == 4'd8) ? (8'(l) < cx_cmd[dq_fc].mlim) : ((32'(dq_k8) + l) < 32'(cx_cmd[dq_fc].nlim));
     end
     wire dq_scl_req  = dq_fc_v && (|dq_kmask);
     wire dq_scl_skip = dq_fc_v && ~(|dq_kmask);
@@ -1992,7 +2199,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         `endif
             dqr_req.rw = 1'b1;
             for (integer l = 0; l < 8; ++l) begin
-                dqr_req.mask[l]   = (4'(l) < dq_cmd.mlim);
+                dqr_req.mask[l]   = (8'(l) < dq_cmd.mlim);
                 dqr_req.addr[l]   = LSU_ADDR_WIDTH'((ra >> 2) + 32'(l));
                 dqr_req.byteen[l] = {LSU_WORD_SIZE{1'b1}};
                 dqr_req.data[l]   = dq_sf_d[dq_sf_rp][l*32 +: 32];
@@ -2020,7 +2227,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             // assign a context
             if (dq_assign) begin
                 cx_v[dq_free_ctx] <= 1'b1; cx_rdy[dq_free_ctx] <= 1'b0;
-                cx_b[dq_free_ctx] <= dq_pick; cx_cmd[dq_free_ctx] <= st_q[dq_pick][st_rp[dq_pick]];
+                cx_b[dq_free_ctx] <= dq_pick; cx_cmd[dq_free_ctx] <= dq_sub[dq_pick];
                 cx_k[dq_free_ctx] <= '0; cx_wexp[dq_free_ctx] <= '0; cx_wgot[dq_free_ctx] <= '0;
                 if (~(|cx_v)) cx_old <= dq_free_ctx;
                 dq_rr <= BK_W'((32'(dq_pick) + 1) % NB);
@@ -2104,7 +2311,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     end
     `RUNTIME_ASSERT(~(dq_rsp_fire && ~(cx_v[dq_rsp_ctx] && ~cx_rdy[dq_rsp_ctx])), ("%t: *** %s dequant: unexpected LSU response", $time, INSTANCE_ID))
     `RUNTIME_ASSERT(~(dq_run && ((dq_cmd.dst[1:0] != 2'd0) || (dq_cmd.stride[1:0] != 2'd0) || (dq_cmd.wsp[1:0] != 2'd0) || (dq_cmd.xsp[1:0] != 2'd0)
-                      || (dq_cmd.nlim == 7'd0) || (dq_cmd.nlim > 7'd64) || (dq_cmd.mlim == 4'd0) || (dq_cmd.mlim > 4'd8))),
+                      || (dq_cmd.nlim == 7'd0) || (dq_cmd.nlim > 7'd64) || (dq_cmd.mlim == 8'd0) || (dq_cmd.mlim > 8'd8))),
         ("%t: *** %s tacc.st fp: bad operands (dst/stride/scales 4 B aligned, 1 <= nlim <= 64, 1 <= mlim <= 8)", $time, INSTANCE_ID))
 `else
     assign dqr_valid = 1'b0;
@@ -2182,7 +2389,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
             perf_wait_x    <= perf_wait_x + 64'($countones(perf_blk_wx));
             perf_wait_w    <= perf_wait_w + 64'($countones(perf_blk_ww));
             perf_wait_a    <= perf_wait_a + 64'($countones(perf_blk_wa));
-            perf_gemm_k    <= perf_gemm_k + 64'(f_fire && (f_op == OP_GEMM) ? f_rs1 : 32'd0);
+            perf_gemm_k    <= perf_gemm_k + ((f_fire && (f_op == OP_GEMM)) ? 64'(f_rs1) * 64'(5'(gc_ns) + 5'd1) : 64'd0);
         end
     end
 `ifdef PERF_ENABLE
