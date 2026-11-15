@@ -61,6 +61,9 @@ module VX_afu_wrap import VX_gpu_pkg::*; #(
     // Tile-stream AXI4 read masters (one per HBM pseudo-channel)
     `MP_REPEAT (`VX_CFG_STREAM_NUM_MASTERS, GEN_AXI_STR, MP_COMMA),
 `endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    `GEN_AXI_STR0_W,
+`endif
     // AXI4 host-memory master interface (CP command ring + host side of DMA)
     `GEN_AXI_HOST,
     // AXI4-Lite slave interface
@@ -151,6 +154,10 @@ module VX_afu_wrap import VX_gpu_pkg::*; #(
     for (genvar i = 0; i < VX_STR_PORTS; ++i) begin : g_str_addressing
         assign m_axi_str_araddr_a[i] = C_M_AXI_MEM_ADDR_WIDTH'(m_axi_str_araddr_u[i]) + C_M_AXI_MEM_ADDR_WIDTH'(`PLATFORM_MEMORY_OFFSET);
     end
+`endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    wire [M_AXI_MEM_ADDR_WIDTH-1:0]      m_axi_owr_awaddr_u;
+    assign m_axi_str_0_awaddr = C_M_AXI_MEM_ADDR_WIDTH'(m_axi_owr_awaddr_u) + C_M_AXI_MEM_ADDR_WIDTH'(`PLATFORM_MEMORY_OFFSET);
 `endif
 
     reg [`VX_CFG_RESET_DELAY-1:0] vx_reset_shift_r;
@@ -603,6 +610,24 @@ module VX_afu_wrap import VX_gpu_pkg::*; #(
             .m_axi_str_rid     (m_axi_str_rid_a),
             .m_axi_str_rresp   (m_axi_str_rresp_a),
         `endif
+        `ifdef VX_CFG_TCU_SEQ_OSTREAM
+            .m_axi_owr_awvalid (m_axi_str_0_awvalid),
+            .m_axi_owr_awready (m_axi_str_0_awready),
+            .m_axi_owr_awaddr  (m_axi_owr_awaddr_u),
+            .m_axi_owr_awid    (m_axi_str_0_awid),
+            .m_axi_owr_awlen   (m_axi_str_0_awlen),
+            .m_axi_owr_awsize  (m_axi_str_0_awsize),
+            .m_axi_owr_awburst (m_axi_str_0_awburst),
+            .m_axi_owr_wvalid  (m_axi_str_0_wvalid),
+            .m_axi_owr_wready  (m_axi_str_0_wready),
+            .m_axi_owr_wdata   (m_axi_str_0_wdata),
+            .m_axi_owr_wstrb   (m_axi_str_0_wstrb),
+            .m_axi_owr_wlast   (m_axi_str_0_wlast),
+            .m_axi_owr_bvalid  (m_axi_str_0_bvalid),
+            .m_axi_owr_bready  (m_axi_str_0_bready),
+            .m_axi_owr_bid     (m_axi_str_0_bid),
+            .m_axi_owr_bresp   (m_axi_str_0_bresp),
+        `endif
 
             .dcr_req_valid	(dcr_req_valid),
             .dcr_req_rw		(dcr_req_rw),
@@ -819,6 +844,19 @@ module VX_afu_wrap import VX_gpu_pkg::*; #(
             .str_rsp_beat   ('{default: '0}),
             .str_rsp_tag    ('{default: '0}),
             `UNUSED_PIN (str_rsp_ready),
+        `endif
+        `ifdef VX_CFG_TCU_SEQ_OSTREAM
+            `UNUSED_PIN (owr_req_valid),
+            `UNUSED_PIN (owr_req_addr),
+            `UNUSED_PIN (owr_req_len),
+            .owr_req_ready  (1'b0),
+            `UNUSED_PIN (owr_dat_valid),
+            `UNUSED_PIN (owr_dat_data),
+            `UNUSED_PIN (owr_dat_strb),
+            `UNUSED_PIN (owr_dat_last),
+            .owr_dat_ready  (1'b0),
+            .owr_rsp_valid  (1'b0),
+            `UNUSED_PIN (owr_rsp_ready),
         `endif
 
             .dcr_req_valid  (dcr_req_valid),

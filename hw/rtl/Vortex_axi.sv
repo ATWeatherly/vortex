@@ -90,6 +90,25 @@ module Vortex_axi import VX_gpu_pkg::*; #(
     input  wire [AXI_TID_WIDTH-1:0]     m_axi_str_rid [VX_STR_PORTS],
     input  wire [1:0]                   m_axi_str_rresp [VX_STR_PORTS],
 `endif
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    // Output stream: the write channels of stream master 0 (VX_owr_to_axi)
+    output wire                         m_axi_owr_awvalid,
+    input  wire                         m_axi_owr_awready,
+    output wire [AXI_ADDR_WIDTH-1:0]    m_axi_owr_awaddr,
+    output wire [AXI_TID_WIDTH-1:0]     m_axi_owr_awid,
+    output wire [7:0]                   m_axi_owr_awlen,
+    output wire [2:0]                   m_axi_owr_awsize,
+    output wire [1:0]                   m_axi_owr_awburst,
+    output wire                         m_axi_owr_wvalid,
+    input  wire                         m_axi_owr_wready,
+    output wire [AXI_DATA_WIDTH-1:0]    m_axi_owr_wdata,
+    output wire [AXI_DATA_WIDTH/8-1:0]  m_axi_owr_wstrb,
+    output wire                         m_axi_owr_wlast,
+    input  wire                         m_axi_owr_bvalid,
+    output wire                         m_axi_owr_bready,
+    input  wire [AXI_TID_WIDTH-1:0]     m_axi_owr_bid,
+    input  wire [1:0]                   m_axi_owr_bresp,
+`endif
 
     // DCR write request
     input  wire                         dcr_req_valid,
@@ -182,6 +201,54 @@ module Vortex_axi import VX_gpu_pkg::*; #(
     end
 `endif
 
+`ifdef VX_CFG_TCU_SEQ_OSTREAM
+    `STATIC_ASSERT(AXI_DATA_WIDTH == VX_OWR_BEAT_SIZE * 8, ("output stream beat must equal the AXI data width"))
+    wire                            owr_req_valid, owr_req_ready, owr_dat_valid, owr_dat_ready, owr_dat_last;
+    wire                            owr_rsp_valid, owr_rsp_ready;
+    wire [VX_OWR_ADDR_WIDTH-1:0]    owr_req_addr;
+    wire [VX_OWR_LEN_WIDTH-1:0]     owr_req_len;
+    wire [VX_OWR_BEAT_SIZE*8-1:0]   owr_dat_data;
+    wire [VX_OWR_BEAT_SIZE-1:0]     owr_dat_strb;
+    VX_owr_to_axi #(
+        .DATA_WIDTH      (AXI_DATA_WIDTH),
+        .ADDR_WIDTH_IN   (VX_OWR_ADDR_WIDTH),
+        .ADDR_WIDTH_OUT  (AXI_ADDR_WIDTH),
+        .LEN_WIDTH       (VX_OWR_LEN_WIDTH),
+        .TAG_WIDTH_OUT   (AXI_TID_WIDTH),
+        .MAX_OUTSTANDING (16)
+    ) owr_axi (
+        .clk            (clk),
+        .reset          (reset),
+        .owr_req_valid  (owr_req_valid),
+        .owr_req_addr   (owr_req_addr),
+        .owr_req_len    (owr_req_len),
+        .owr_req_ready  (owr_req_ready),
+        .owr_dat_valid  (owr_dat_valid),
+        .owr_dat_data   (owr_dat_data),
+        .owr_dat_strb   (owr_dat_strb),
+        .owr_dat_last   (owr_dat_last),
+        .owr_dat_ready  (owr_dat_ready),
+        .owr_rsp_valid  (owr_rsp_valid),
+        .owr_rsp_ready  (owr_rsp_ready),
+        .m_axi_awvalid  (m_axi_owr_awvalid),
+        .m_axi_awready  (m_axi_owr_awready),
+        .m_axi_awaddr   (m_axi_owr_awaddr),
+        .m_axi_awid     (m_axi_owr_awid),
+        .m_axi_awlen    (m_axi_owr_awlen),
+        .m_axi_awsize   (m_axi_owr_awsize),
+        .m_axi_awburst  (m_axi_owr_awburst),
+        .m_axi_wvalid   (m_axi_owr_wvalid),
+        .m_axi_wready   (m_axi_owr_wready),
+        .m_axi_wdata    (m_axi_owr_wdata),
+        .m_axi_wstrb    (m_axi_owr_wstrb),
+        .m_axi_wlast    (m_axi_owr_wlast),
+        .m_axi_bvalid   (m_axi_owr_bvalid),
+        .m_axi_bready   (m_axi_owr_bready),
+        .m_axi_bid      (m_axi_owr_bid),
+        .m_axi_bresp    (m_axi_owr_bresp)
+    );
+`endif
+
     `SCOPE_IO_SWITCH (1);
 
     Vortex vortex (
@@ -214,6 +281,19 @@ module Vortex_axi import VX_gpu_pkg::*; #(
         .str_rsp_beat   (str_rsp_beat),
         .str_rsp_tag    (str_rsp_tag),
         .str_rsp_ready  (str_rsp_ready),
+    `endif
+    `ifdef VX_CFG_TCU_SEQ_OSTREAM
+        .owr_req_valid  (owr_req_valid),
+        .owr_req_addr   (owr_req_addr),
+        .owr_req_len    (owr_req_len),
+        .owr_req_ready  (owr_req_ready),
+        .owr_dat_valid  (owr_dat_valid),
+        .owr_dat_data   (owr_dat_data),
+        .owr_dat_strb   (owr_dat_strb),
+        .owr_dat_last   (owr_dat_last),
+        .owr_dat_ready  (owr_dat_ready),
+        .owr_rsp_valid  (owr_rsp_valid),
+        .owr_rsp_ready  (owr_rsp_ready),
     `endif
 
         .dcr_req_valid  (dcr_req_valid),

@@ -97,6 +97,44 @@
 	input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]   	m_axi_str_``i``_rid, \
 	input  wire [1:0]                           m_axi_str_``i``_rresp
 
+// Output stream (VX_CFG_TCU_SEQ_OSTREAM): the write channels of stream master 0, so m_axi_str_0 becomes a
+// read/write master on the same HBM switch port (no extra platform port).
+`define GEN_AXI_STR0_W \
+	output wire                                 m_axi_str_0_awvalid, \
+	input  wire                                 m_axi_str_0_awready, \
+	output wire [C_M_AXI_MEM_ADDR_WIDTH-1:0]   	m_axi_str_0_awaddr, \
+	output wire [C_M_AXI_MEM_ID_WIDTH-1:0]     	m_axi_str_0_awid, \
+	output wire [7:0]                           m_axi_str_0_awlen, \
+	output wire [2:0]                           m_axi_str_0_awsize, \
+	output wire [1:0]                           m_axi_str_0_awburst, \
+	output wire                                 m_axi_str_0_wvalid, \
+	input  wire                                 m_axi_str_0_wready, \
+	output wire [C_M_AXI_MEM_DATA_WIDTH-1:0]   	m_axi_str_0_wdata, \
+	output wire [C_M_AXI_MEM_DATA_WIDTH/8-1:0] 	m_axi_str_0_wstrb, \
+	output wire                                 m_axi_str_0_wlast, \
+	input  wire                                 m_axi_str_0_bvalid, \
+	output wire                                 m_axi_str_0_bready, \
+	input  wire [C_M_AXI_MEM_ID_WIDTH-1:0]   	m_axi_str_0_bid, \
+	input  wire [1:0]                           m_axi_str_0_bresp
+
+`define AXI_STR0_W_ARGS \
+    .m_axi_str_0_awvalid(m_axi_str_0_awvalid), \
+    .m_axi_str_0_awready(m_axi_str_0_awready), \
+    .m_axi_str_0_awaddr(m_axi_str_0_awaddr), \
+    .m_axi_str_0_awid(m_axi_str_0_awid), \
+    .m_axi_str_0_awlen(m_axi_str_0_awlen), \
+    .m_axi_str_0_awsize(m_axi_str_0_awsize), \
+    .m_axi_str_0_awburst(m_axi_str_0_awburst), \
+    .m_axi_str_0_wvalid(m_axi_str_0_wvalid), \
+    .m_axi_str_0_wready(m_axi_str_0_wready), \
+    .m_axi_str_0_wdata(m_axi_str_0_wdata), \
+    .m_axi_str_0_wstrb(m_axi_str_0_wstrb), \
+    .m_axi_str_0_wlast(m_axi_str_0_wlast), \
+    .m_axi_str_0_bvalid(m_axi_str_0_bvalid), \
+    .m_axi_str_0_bready(m_axi_str_0_bready), \
+    .m_axi_str_0_bid(m_axi_str_0_bid), \
+    .m_axi_str_0_bresp(m_axi_str_0_bresp)
+
 `define AXI_STR_ARGS(i) \
     .m_axi_str_``i``_arvalid(m_axi_str_``i``_arvalid), \
     .m_axi_str_``i``_arready(m_axi_str_``i``_arready), \
