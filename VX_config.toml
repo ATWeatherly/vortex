@@ -351,7 +351,9 @@ VX_CFG_TCU_SEQ_LBATCH = false
 # row stores; completion = the last write response. Requires VX_CFG_TCU_SEQ_STF and VX_CFG_TSU_ENABLE; v1: one core.
 VX_CFG_TCU_SEQ_OSTREAM = false
 # Batch-major C from the output stream (tacc.st ctl bit 13, C[dst + m*ACC_STRIDE + 4n]; DESIGN.md 3.11): adds the
-# per-slab transpose buffer. Requires VX_CFG_TCU_SEQ_OSTREAM. Off by default.
+# per-slab transpose buffer. Requires VX_CFG_TCU_SEQ_OSTREAM. Off by default; without it bit 13 is an RTL assert.
+# The large-batch stage-2 bitstream sets -DVX_CFG_TCU_SEQ_OSTREAM_CMAJ (it removes the host transpose, ~0.95 s of the
+# 4.4 s 7B batch-128 step). This is the only define for batch-major C (VX_CFG_TCU_SEQ_CMAJ_ENABLE is not used).
 VX_CFG_TCU_SEQ_OSTREAM_CMAJ = false
 
 [dxa]
