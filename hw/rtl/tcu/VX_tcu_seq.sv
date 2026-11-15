@@ -901,14 +901,35 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [WLL-1:0][1:0] wl_blk;
     wire [WLL-1:0][1:0] wl_slot;
     wire [WLL-1:0]      wl_fire;
+    // Per-slot landing readiness (an expectation is queued and its WAR cap is met), registered (default; opt-out
+    // -DVX_CFG_TCU_SEQ_WL_RDY_NOREG): the lws_rp -> head cap -> w_rd_done compare cone then no longer runs on
+    // through the TSU worker's landing skid buffer into the W-bank URAM write port (p8-int c12k placed: -0.92 ns).
+    // Exact: readiness rises long before the first beat (a transfer starts only after its wl_go, which is the same
+    // condition, and its beats follow a memory round trip), and it falls only at the landing's own done, after its
+    // last beat; the next transfer's beats again need a new wl_go first. Asserted below in simulation.
+    logic [NB-1:0][NWS-1:0] wl_rdy_c;
+    always_comb begin
+        for (integer b = 0; b < NB; ++b) for (integer i = 0; i < NWS; ++i)
+            wl_rdy_c[b][i] = (lws_cnt[b][i] != 2'd0) && gen_ok(w_rd_done[b][i], lws_q[b][i][lws_rp[b][i]].cap);
+    end
+`ifdef VX_CFG_TCU_SEQ_WL_RDY_NOREG
+    wire [NB-1:0][NWS-1:0] wl_rdy = wl_rdy_c;
+`else
+    reg  [NB-1:0][NWS-1:0] wl_rdy;
+    always_ff @(posedge clk) begin
+        if (reset) wl_rdy <= '0;
+        else       wl_rdy <= wl_rdy_c;
+    end
+`endif
     for (genvar l = 0; l < WLL; ++l) begin : g_wl_lane
         lws_ent_t wl_head;
         assign wl_blk[l]  = wl_beat[l].blk;
         assign wl_slot[l] = wl_beat[l].slot;
         assign wl_head    = lws_q[wl_blk[l]][wl_slot[l]][lws_rp[wl_blk[l]][wl_slot[l]]];
-        assign wl_ready[l] = (32'(wl_blk[l]) < NB) && (lws_cnt[wl_blk[l]][wl_slot[l]] != 2'd0)
-                          && gen_ok(w_rd_done[wl_blk[l]][wl_slot[l]], wl_head.cap) && ~wb_lsu_busy[wl_blk[l]];
+        assign wl_ready[l] = (32'(wl_blk[l]) < NB) && wl_rdy[wl_blk[l]][wl_slot[l]] && ~wb_lsu_busy[wl_blk[l]];
         assign wl_fire[l] = wl_valid[l] && wl_ready[l];
+        `RUNTIME_ASSERT(~wl_fire[l] || wl_rdy_c[wl_blk[l]][wl_slot[l]],
+            ("%t: *** %s landing lane %0d: beat accepted on stale readiness (blk %0d slot %0d)", $time, INSTANCE_ID, l, wl_blk[l], wl_slot[l]))
     `ifdef VX_DBG_LAND_MONITOR
         // landing race monitor (simulation): beats presented with no expectation / WAR cap not met; must stay 0
         reg [31:0] dbg_noexp, dbg_nocap;
@@ -924,6 +945,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         end
     `endif
         `UNUSED_VAR (wl_head.wid)
+        `UNUSED_VAR (wl_head.cap)   // read only by the landing monitor (VX_DBG_LAND_MONITOR)
         `RUNTIME_ASSERT(~wl_valid[l] || ((32'(wl_blk[l]) % WLL) == l),
             ("%t: *** %s landing lane %0d carries block %0d (lanes own blocks b mod %0d)", $time, INSTANCE_ID, l, wl_blk[l], WLL))
         `RUNTIME_ASSERT(~wl_fire[l] || ((wl_beat[l].simt ? (32'(wl_beat[l].seg) >> 3) : 32'(wl_beat[l].seg)) < CX),
@@ -1404,13 +1426,17 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         // mod 8, entry (slot*64 + r0 + j)*CX + c/8: 8 distinct banks, one address each.
         // Block b is only ever written by lane b mod WLL (lane rule, asserted above): static lane per block, so
         // each block's bank write ports see one lane instead of a WLL-way mux (seq-area OOC: -32k LUT per core).
+        // Without the LSU weight loader (NO_LDW) the landing lane is the block's only W writer: address / data /
+        // byte enables follow the lane's beat unconditionally and only the write enable waits for the fire, so the
+        // address cone into the URAM no longer depends on the acceptance logic.
         for (integer b = 0; b < NB; ++b) begin
             automatic integer l = b % WLL;
-            if (wl_fire[l] && (wl_blk[l] == 2'(b))) begin
+            automatic logic   hit = wl_fire[l] && (wl_blk[l] == 2'(b));
+            if (hit || (HAS_LDW == 0)) begin
                 for (integer j = 0; j < 8; ++j) begin
                     automatic logic [2:0] bk = wl_beat[l].simt ? 3'(32'(wl_beat[l].row) + 32'(j) + 32'(wl_beat[l].seg))
                                                                : 3'(32'(wl_beat[l].row) + 32'(j));
-                    wb_we[b][bk]  = 1'b1;
+                    wb_we[b][bk]  = hit;
                     wb_wa[b][bk]  = wl_beat[l].simt
                         ? WA_W'((32'(wl_slot[l]) * WROWS + 32'(wl_beat[l].row) + 32'(j)) * CX + (32'(wl_beat[l].seg) >> 3))
                         : WA_W'((32'(wl_slot[l]) * WROWS + 32'(wl_beat[l].row)) * CX + 32'(wl_beat[l].seg));
