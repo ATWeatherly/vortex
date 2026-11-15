@@ -408,8 +408,10 @@ private:
 #endif
     const uint32_t nlim = c[LIMITS] & 0x7fu, stride = c[ACC_STRIDE];
     const uint32_t mlim = kLBatch ? (c[LIMITS] >> 8) & 0xffu : (c[LIMITS] >> 8) & 0xfu;
+    // ctl bit 13 = batch-major C (DESIGN.md 3.11, tgemm_isa.md §3.3; needs ostream): C[dst + m*ACC_STRIDE + 4n]
+    const bool cmaj = ((ctl >> 13) & 1u) != 0;
     if (mode != 0 || mem_.is_lmem(dst) || (dst & 3u) || (stride & 3u) || stride == 0 || nlim == 0 || nlim > 64
-        || mlim == 0 || mlim > 8 * S || ((ctl >> 8) & 1u) || (S > 1 && !ostr)) {
+        || mlim == 0 || mlim > 8 * S || ((ctl >> 8) & 1u) || (S > 1 && !ostr) || (cmaj && !ostr)) {
       std::cerr << "*** tacc.st fp: illegal dst 0x" << std::hex << dst << " ctl 0x" << ctl << " limits 0x" << c[LIMITS]
                 << std::dec << " stride " << stride << std::endl;
       std::abort();
@@ -418,16 +420,25 @@ private:
     float ws[64], xs[128];
     mem_.read(c[WSCALE], ws, (uint64_t)nlim * 4);
     mem_.read(c[XSCALE], xs, (uint64_t)mlim * 4);
-    for (uint32_t n = 0; n < nlim; ++n) {
-      float row[128];
+    auto value = [&](uint32_t n, uint32_t m) -> float {
+      const auto& D = acc_.at(b).at(tb4 | ((t + m / 8) & 15u));
+      volatile float f  = (float)D[(m % 8) * 64 + n];
+      volatile float p1 = f * ws[n];
+      volatile float p2 = p1 * xs[m];
+      return 0.0f + p2;
+    };
+    if (cmaj) {   // one nlim-value run per batch row
       for (uint32_t m = 0; m < mlim; ++m) {
-        const auto& D = acc_.at(b).at(tb4 | ((t + m / 8) & 15u));
-        volatile float f  = (float)D[(m % 8) * 64 + n];
-        volatile float p1 = f * ws[n];
-        volatile float p2 = p1 * xs[m];
-        row[m] = 0.0f + p2;
+        float row[64];
+        for (uint32_t n = 0; n < nlim; ++n) row[n] = value(n, m);
+        mem_.write((uint64_t)dst + (uint64_t)m * stride, row, (uint64_t)nlim * 4);
       }
-      mem_.write((uint64_t)dst + (uint64_t)n * stride, row, (uint64_t)mlim * 4);
+    } else {
+      for (uint32_t n = 0; n < nlim; ++n) {
+        float row[128];
+        for (uint32_t m = 0; m < mlim; ++m) row[m] = value(n, m);
+        mem_.write((uint64_t)dst + (uint64_t)n * stride, row, (uint64_t)mlim * 4);
+      }
     }
     // timing: S = 1 (stock) = 2 values/cycle through the dequant unit, unchanged under LBATCH (L1: the stock path stays
     // cycle-identical); an S > 1 stream store = kStreamValsPerCycle
@@ -442,8 +453,10 @@ private:
       const uint64_t drain = vals / rate;
       os_dq_free_ = start + drain;
       acc_st_free_.at(b) = start + drain;
-      const uint64_t row_beats = std::max<uint64_t>(1, ((uint64_t)mlim * 4 + 63) / 64);
-      const uint64_t nb = (uint64_t)nlim * ((row_beats + 15) / 16), beats = (uint64_t)nlim * row_beats;
+      // n-major: one run per weight row (mlim values); batch-major (bit 13): one 256 B run per batch row (nlim values)
+      const uint64_t runs = cmaj ? mlim : nlim, run_vals = cmaj ? nlim : mlim;
+      const uint64_t row_beats = std::max<uint64_t>(1, (run_vals * 4 + 63) / 64);
+      const uint64_t nb = runs * ((row_beats + 15) / 16), beats = runs * row_beats;
       const uint64_t port = std::max<uint64_t>(beats, nb * kOwrLat / kOwrMaxOut);
       const uint64_t issue_end = std::max(start + drain, std::max(owr_free_, start) + port);
       owr_free_ = issue_end;

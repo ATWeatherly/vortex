@@ -87,6 +87,8 @@ static inline uint32_t vx_tgemm_ctl_slabs(uint32_t acc_tile, uint32_t x_slot, ui
 #define VX_TBUF_X_SLOT(s) ((s) & 15u)
 // output-stream tacc.st fp (ctl bit 11 = ostream): S tiles tile .. tile + S-1 of set acc_set (ctl[12]) as one
 // 64 x (8*S) fp32 block through the output stream, LIMITS mlim = [15:8] (1..8*S)
+// ctl bit 13 (with bit 11): batch-major C, C[dst + m*ACC_STRIDE + 4n] (one nlim-value run per batch row)
+#define VX_TACC_CMAJ (1u << 13)
 static inline uint32_t vx_tacc_ctl_fp_slabs(uint32_t acc_tile, uint32_t slabs, uint32_t acc_set) {
   return vx_tacc_ctl_fp(acc_tile, 0) | (1u << 11) | ((acc_set & 1) << 12) | (((slabs - 1) & 0xf) << 28);
 }
