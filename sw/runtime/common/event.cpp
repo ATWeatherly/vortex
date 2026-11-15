@@ -6,6 +6,7 @@
 // http://www.apache.org/licenses/LICENSE-2.0
 
 #include "vortex2_internal.h"
+#include "rt_timing.h"   // VX_RT_TIMING=1 (S0.3)
 
 namespace vx {
 
@@ -48,6 +49,7 @@ void Event::complete(vx_result_t status) {
 }
 
 vx_result_t Event::wait_value(uint64_t value, uint64_t timeout_ns) {
+    RTT_SCOPE("event.wait_value(host wait)");
     std::unique_lock<std::mutex> g(mu_);
     const auto pred = [&] {
         return counter_ >= value || error_ != VX_SUCCESS;
