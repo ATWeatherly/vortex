@@ -410,6 +410,9 @@ private:
     const uint32_t mlim = kLBatch ? (c[LIMITS] >> 8) & 0xffu : (c[LIMITS] >> 8) & 0xfu;
     // ctl bit 13 = batch-major C (DESIGN.md 3.11, tgemm_isa.md §3.3; needs ostream): C[dst + m*ACC_STRIDE + 4n]
     const bool cmaj = ((ctl >> 13) & 1u) != 0;
+#ifndef VX_CFG_TCU_SEQ_OSTREAM_CMAJ
+    if (cmaj) { std::cerr << "*** tacc.st: ctl bit 13 (batch-major C) needs -DVX_CFG_TCU_SEQ_OSTREAM_CMAJ (RTL asserts)" << std::endl; std::abort(); }
+#endif
     if (mode != 0 || mem_.is_lmem(dst) || (dst & 3u) || (stride & 3u) || stride == 0 || nlim == 0 || nlim > 64
         || mlim == 0 || mlim > 8 * S || ((ctl >> 8) & 1u) || (S > 1 && !ostr) || (cmaj && !ostr)) {
       std::cerr << "*** tacc.st fp: illegal dst 0x" << std::hex << dst << " ctl 0x" << ctl << " limits 0x" << c[LIMITS]
