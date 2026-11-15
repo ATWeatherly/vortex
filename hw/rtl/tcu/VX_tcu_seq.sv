@@ -854,14 +854,22 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     for (genvar bk = 0; bk < 8; ++bk) begin : g_xbank
         reg [63:0] rd_r;
         if (LB != 0) begin : g_u
+            // The read address and enable are registered first (XRL = 2): the grant / slot / chunk cone then ends at
+            // a flip-flop instead of running on through the 6-deep URAM cascade (p8-int c12k placed worst path,
+            // fl_g -> fl_w_av -> xr_sel -> address -> CAS_IN_ADDR, -1.0 ns at 5 ns). The fill uses the X data only
+            // after the group's 8 W read steps, so the extra cycle is never exposed.
             (* ram_style = "ultra" *) reg [63:0] mem [XD];
+            reg             re_q;
+            reg [XA_W-1:0]  ra_q;
             always_ff @(posedge clk) begin
                 if (xb_we[bk]) begin
                     for (integer j = 0; j < 8; ++j) begin
                         if (xb_wbe[bk][j]) mem[xb_wa[bk]][j*8 +: 8] <= xb_wd[bk][j*8 +: 8];
                     end
                 end
-                if (xb_re) rd_r <= mem[xb_ra[bk]];
+                re_q <= xb_re;
+                ra_q <= xb_ra[bk];
+                if (re_q) rd_r <= mem[ra_q];
             end
         end else begin : g_b
             (* ram_style = "block" *) reg [63:0] mem [XD];
@@ -1501,12 +1509,34 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         xr_ch_d   <= xr_ch[xr_sel];
         xr_slot_d <= xr_slot[xr_sel];
     end
+    // X read data arrives XRL cycles after the grant: 1 (BRAM banks) or 2 (LBATCH URAM banks, registered address)
+    localparam XRL = (LB != 0) ? 2 : 1;
+    wire [BK_W-1:0]  xr_sel_v;
+    wire             xr_any_v;
+    wire [CHX_W-1:0] xr_ch_v;
+    wire [XS_W-1:0]  xr_slot_v;
+    if (XRL == 2) begin : g_xrl2
+        reg [BK_W-1:0]  sel_r;
+        reg             any_r;
+        reg [CHX_W-1:0] ch_r;
+        reg [XS_W-1:0]  slot_r;
+        always_ff @(posedge clk) begin
+            if (reset) any_r <= 1'b0;
+            else       any_r <= xr_any_d;
+            sel_r  <= xr_sel_d;
+            ch_r   <= xr_ch_d;
+            slot_r <= xr_slot_d;
+        end
+        assign xr_sel_v = sel_r; assign xr_any_v = any_r; assign xr_ch_v = ch_r; assign xr_slot_v = slot_r;
+    end else begin : g_xrl1
+        assign xr_sel_v = xr_sel_d; assign xr_any_v = xr_any_d; assign xr_ch_v = xr_ch_d; assign xr_slot_v = xr_slot_d;
+    end
     // de-skewed X rows of the last read
     logic [7:0][63:0] xr_rows;
     always_comb begin
         for (integer m = 0; m < 8; ++m) begin
-            automatic logic [2:0] bk = 3'(32'(m) + 32'(xr_ch_d));
-            xr_rows[m] = (4'(m) < x_rows_r[xr_slot_d]) ? xb_rd[bk] : 64'd0;
+            automatic logic [2:0] bk = 3'(32'(m) + 32'(xr_ch_v));
+            xr_rows[m] = (4'(m) < x_rows_r[xr_slot_v]) ? xb_rd[bk] : 64'd0;
         end
     end
 
@@ -1621,6 +1651,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
         reg [2:0]  cs_j;
         wire       cs_free;
         reg        w_buf_d_x;   // buffer that the X read granted this cycle fills
+        wire       w_buf_v_x;   // ... at the time its data arrives (XRL cycles after the grant)
 
         always_ff @(posedge clk) begin
             if (reset) begin
@@ -1719,14 +1750,17 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                     end
                 end
             end
-            if (xr_any_d && (xr_sel_d == BK_W'(b))) begin
-                gb_x[w_buf_d_x] <= xr_rows;
+            if (xr_any_v && (xr_sel_v == BK_W'(b))) begin
+                gb_x[w_buf_v_x] <= xr_rows;
             end
         end
-        // X read data lands in the buffer being filled at grant time
+        // X read data lands in the buffer being filled at grant time (XRL cycles later)
+        reg w_buf_d_x2;
         always_ff @(posedge clk) begin
-            w_buf_d_x <= fl_buf;
+            w_buf_d_x  <= fl_buf;
+            w_buf_d_x2 <= w_buf_d_x;
         end
+        assign w_buf_v_x = (XRL == 2) ? w_buf_d_x2 : w_buf_d_x;
 
         // ------------------------------------------------ MAC consume
         wire       cs_v     = gb_v[cs_buf];
