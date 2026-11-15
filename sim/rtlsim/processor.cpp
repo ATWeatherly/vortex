@@ -206,6 +206,8 @@ public:
   }
 
   ~Impl() {
+    if (throttle_on()) printf("[sim] AXI throttle held-request cycles: wr_full=%lu rd_full=%lu raw=%lu war=%lu\n",
+                              (unsigned long)st_wrfull_, (unsigned long)st_rdfull_, (unsigned long)st_raw_, (unsigned long)st_war_);
     this->cout_flush();
 
   #ifdef VCD_OUTPUT
@@ -695,17 +697,17 @@ private:
         #else
           uint64_t nxt_addr = (uint64_t(device_->mem_req_addr[b]) + (b << g_mem_bank_addr_width)) * VX_CFG_PLATFORM_MEMORY_DATA_SIZE;
         #endif
-          if (rw && throttle_max_wr_ && n_wr(b) >= throttle_max_wr_) rdy = false;
-          if (!rw && throttle_max_rd_ && n_rd(b) >= throttle_max_rd_) rdy = false;
+          if (rw && throttle_max_wr_ && n_wr(b) >= throttle_max_wr_) { rdy = false; ++st_wrfull_; }
+          if (!rw && throttle_max_rd_ && n_rd(b) >= throttle_max_rd_) { rdy = false; ++st_rdfull_; }
           if (!rw && throttle_raw_) {
             for (auto r : pending_mem_reqs_[b]) {
-              if (r->write && r->addr == nxt_addr) { rdy = false; break; }
+              if (r->write && r->addr == nxt_addr) { rdy = false; ++st_raw_; break; }
             }
           }
           // WAR: a write is not started while a read of the same line is outstanding (VX_mem_to_axi rtrack)
           if (rw && throttle_war_) {
             for (auto r : pending_mem_reqs_[b]) {
-              if (!r->write && r->addr == nxt_addr) { rdy = false; break; }
+              if (!r->write && r->addr == nxt_addr) { rdy = false; ++st_war_; break; }
             }
           }
           // per-port byte rate (R + W share the port): a request needs a full beat of credit
@@ -761,6 +763,7 @@ private:
   //   VORTEX_MEM_COUPLED=1    writes retire only in order behind read responses (a DRAM
   //                           controller that cannot make progress while read data is refused)
   bool     throttle_coupled_ = false;
+  uint64_t st_wrfull_ = 0, st_rdfull_ = 0, st_raw_ = 0, st_war_ = 0;   // held-request cycles by cause
   bool     throttle_war_    = false;   // VORTEX_MEM_WAR_STALL=1: a write waits for an outstanding read of its line
   bool     throttle_shared_ = false;   // VORTEX_MEM_SHARED=1: the trackers count all banks (one merged AXI port)
   int64_t  throttle_wr_lat_ = -1;      // VORTEX_MEM_WR_LATENCY: write -> BRESP (ticks); -1 = VORTEX_MEM_PIPE_LATENCY
