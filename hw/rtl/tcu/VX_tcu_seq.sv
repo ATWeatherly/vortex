@@ -1911,7 +1911,14 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                 end
             end
         end
-        wire sh_ok = (st_cnt[b] != 0) && (sh.os ? sh_os_ok : gen_ok(a_gm_done[b][so_tl], sh.cap[so_ti]));
+        // registered (timing: the 16-tile test hangs off the queue read port): valid when the head was present and
+        // not popped in the previous cycle; generations only advance, so a ready head stays ready
+        reg sh_os_ok_r, sh_hd_r;
+        always_ff @(posedge clk) begin
+            if (reset) begin sh_os_ok_r <= 1'b0; sh_hd_r <= 1'b0; end
+            else begin sh_os_ok_r <= sh_os_ok; sh_hd_r <= (st_cnt[b] != 0) && ~st_pop[b]; end
+        end
+        wire sh_ok = (st_cnt[b] != 0) && (sh.os ? (sh_hd_r && sh_os_ok_r) : gen_ok(a_gm_done[b][so_tl], sh.cap[so_ti]));
         wire so_tile_done;
 
         // phases: 0 idle, 1 read 8 beats of quarter q, 2 write 16 row chunks, 3 read-back, 4 wait rsp
@@ -2553,6 +2560,7 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     reg  [1:0]                 ob_cont;            // ... and its last part was complete (it may be extended)
     reg  [OB_W-1:0]            ob_ob [2];          // open slot -> buffer
     reg  [31:0]                ob_end [2];         // byte address after the slot's last row
+    reg  [10:0]                ob_endo [2];        // ... as a byte offset from its burst's first beat (0..1024)
 
     // send queue (closed bursts) and B tracking
     reg  [OB_W-1:0]            oq_buf  [OB_N];
@@ -2568,11 +2576,15 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [31:0]  oh_a    = oh_a0 + 32'(oh_skip) * 4;
     wire         oh_j    = dq_sf_j[dq_sf_rp];
     wire [255:0] oh_d    = dq_sf_d[dq_sf_rp];
-    wire [12:0]  oh_w2pg = (13'h1000 - {1'b0, oh_a[11:0]}) >> 2;          // words to the page end (1..1024)
-    wire [3:0]   oh_rem  = 4'd8 - oh_skip;
-    wire [3:0]   oh_cnt  = (oh_w2pg < 13'(oh_rem)) ? 4'(oh_w2pg) : oh_rem;
+    // Timing (placed 5 ns, c6k -0.88): the placement decision is kept off 32-bit carry chains. A later part
+    // (oh_skip != 0) starts at a page boundary, so it never extends a burst and has 8 - oh_skip words; the first part
+    // (oh_skip == 0) has 8 words unless the row starts in the page's last 32 B. Burst-relative quantities use the
+    // slot's 11-bit end offset ob_endo instead of absolute beat addresses.
+    wire         oh_s0   = (oh_skip == 4'd0);
+    wire         oh_pgt  = (oh_a0[11:5] == 7'h7f) && (oh_a0[4:2] != 3'd0);   // first part: row crosses the page end
+    wire [3:0]   oh_cnt  = ~oh_s0 ? (4'd8 - oh_skip) : (oh_pgt ? (4'd8 - 4'(oh_a0[4:2])) : 4'd8);
     wire         oh_final = ((oh_skip + oh_cnt) == 4'd8);
-    wire [31:0]  oh_e    = oh_a + 32'(oh_cnt) * 4;
+    wire [31:0]  oh_e    = oh_a0 + 32'(oh_skip + oh_cnt) * 4;               // byte after the part (register input)
     // valid words of the piece: a prefix (mask = word < limit); the part's valid words oh_skip .. oh_vend-1
     logic [3:0]  oh_vlen;
     always_comb begin
@@ -2582,17 +2594,14 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
     wire [3:0]   oh_vend  = (oh_vlen < (oh_skip + oh_cnt)) ? oh_vlen : (oh_skip + oh_cnt);
     wire         oh_pval  = (oh_vend > oh_skip);                     // the part writes something
     wire         oh_pfull = (oh_vend == (oh_skip + oh_cnt));         // ... all of its words
-    wire [31:0]  oh_ve    = oh_a + 32'(oh_vend - oh_skip) * 4;       // byte after the part's last valid word
-    wire [3:0]   oh_w    = oh_a[5:2];              // word offset of the part inside its first beat
+    wire [3:0]   oh_w    = oh_s0 ? 4'(oh_a0[5:2]) : 4'd0;           // word offset of the part inside its first beat
     wire         oh_v    = dq_run && (dq_sf_cnt != 4'd0) && dq_cmd.os;
-    // extension test against the slot's open burst
+    // extension test against the slot's open burst: contiguous, same 4 KB page (a burst never crosses one, so this
+    // is "oh_a is not a page start"), and the part's last byte within 16 beats of the burst's first
     wire [OB_W-1:0] oh_ob   = ob_ob[oh_j];
-    wire [31:0]  oh_base_b  = 32'(ob_base[oh_ob]) << 6;
-    wire [31:0]  oh_lastb   = (oh_e - 32'd1) >> 6;           // beat address of the part's last byte
-    wire [31:0]  oh_vlastb  = (oh_ve - 32'd1) >> 6;          // ... of its last valid byte
-    wire         oh_ext     = ob_ov[oh_j] && ob_cont[oh_j] && (ob_end[oh_j] == oh_a)
-                           && ((oh_lastb - 32'(ob_base[oh_ob])) < 32'(OB_BTS))
-                           && (((oh_e - 32'd1) >> 12) == (oh_base_b >> 12));
+    wire [11:0]  oh_xe      = 12'(ob_endo[oh_j]) + 12'(32'(oh_cnt) * 4);   // burst offset after the part if extended
+    wire         oh_ext     = ob_ov[oh_j] && ob_cont[oh_j] && oh_s0 && (ob_end[oh_j] == oh_a0)
+                           && (oh_a0[11:0] != 12'd0) && (oh_xe <= 12'd1024);
     // a free buffer for a new burst
     logic [OB_W-1:0] ob_free_i;
     logic            ob_free_v;
@@ -2680,8 +2689,11 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
 
     // ---- the row's word placement: word i of the row goes to beat (oh_w + i) / 16 of the burst, word (oh_w + i) % 16
     wire [OB_W-1:0] ow_buf  = oh_ext ? oh_ob : ob_free_i;
-    wire [OB_AW-1:0] ow_base = oh_ext ? ob_base[oh_ob] : OB_AW'(oh_a >> 6);
-    wire [3:0]      ow_b0   = 4'(32'(oh_a >> 6) - 32'(ow_base));    // beat of the row's first word
+    // part start as a byte offset from the burst's first beat: the slot's end (extension) or the in-beat offset
+    wire [10:0]     ow_po   = oh_ext ? ob_endo[oh_j] : (oh_s0 ? 11'(oh_a0[5:0]) : 11'd0);
+    wire [3:0]      ow_b0   = 4'(ow_po >> 6);                         // beat of the part's first word
+    wire [10:0]     ow_vo   = ow_po + 11'(32'(oh_vend - oh_skip) * 4);  // ... after its last valid word
+    wire [10:0]     ow_eo   = ow_po + 11'(32'(oh_cnt) * 4);             // ... after the part
 
     always_ff @(posedge clk) begin
         if (reset) begin
@@ -2708,9 +2720,10 @@ module VX_tcu_seq import VX_gpu_pkg::*, VX_tcu_pkg::*; #(
                     ob_ob[oh_j] <= ob_free_i;
                 end
                 ob_end[oh_j]  <= oh_e;
+                ob_endo[oh_j] <= ow_eo;
                 ob_cont[oh_j] <= oh_pfull;
-                ob_nbt[ow_buf] <= 5'(oh_vlastb - 32'(ow_base)) + 5'd1;
-                ob_ew[ow_buf]  <= 9'((oh_ve - (32'(ow_base) << 6)) >> 2);
+                ob_nbt[ow_buf] <= 5'((ow_vo - 11'd1) >> 6) + 5'd1;
+                ob_ew[ow_buf]  <= 9'(ow_vo >> 2);
             end
             // send
             if (os_aw_fire) begin os_snd <= 1'b1; os_bt <= '0; end
