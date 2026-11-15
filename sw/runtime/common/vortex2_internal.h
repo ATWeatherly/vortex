@@ -409,6 +409,16 @@ private:
     };
     vx_result_t host_alloc(uint64_t size, HostMem* out);
     void        host_free (uint64_t cp_addr);
+    // sw/rt-lean: CP DMA staging buffers are recycled instead of host_alloc / host_free per transfer
+    // (S0.3: ~50-75 us per transfer on XRT). VX_RT_STAGE_POOL=0 restores the per-transfer allocation.
+    vx_result_t staging_acquire(uint64_t size, HostMem* out);
+    void        staging_release(const HostMem& hm);
+    std::mutex                     staging_mu_;
+    std::vector<HostMem>           staging_free_;
+    // sw/rt-lean: the post-launch COUT drain (2 CP DMA reads, ~80 us) runs once per VX_COUT_DRAIN_EVERY launches /
+    // batches (default 16; 1 = every launch, the old behaviour) and at device teardown.
+    vx_result_t drain_cout_maybe();
+    uint64_t                       cout_drain_count_ = 0;
 
     std::unique_ptr<Platform>      platform_;
     uint64_t                       cycle_freq_hz_;

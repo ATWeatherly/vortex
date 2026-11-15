@@ -163,6 +163,12 @@ Device::~Device() {
     // load-bearing: the fetch is still enabled and still pointed at the ring,
     // and on a backend that stages CP memory in device memory the free below
     // hands those bytes straight back to the allocator.
+    (void)drain_cout();   // sw/rt-lean: the console tail the deferred drains have not printed yet
+    {
+        std::lock_guard<std::mutex> g(staging_mu_);
+        for (auto& hm : staging_free_) host_free(hm.cp_addr);
+        staging_free_.clear();
+    }
     cp_quiesce_();
     // Release the CP ring / head / completion host buffers.
     if (cp_ring_.cp_addr) host_free(cp_ring_.cp_addr);
@@ -592,7 +598,7 @@ vx_result_t Device::cp_batch_end() {
     // writes are coherent: drain the console rings once for the whole batch
     // (deferred from each in-batch cp_submit_launch).
     RTT_SCOPE("batch.drain_cout");
-    return drain_cout();
+    return drain_cout_maybe();
 }
 
 vx_result_t Device::cp_submit_cl_(const void* cl) {
@@ -850,7 +856,7 @@ vx_result_t Device::cp_submit_launch() {
     if (tls_batch_owner == this) return VX_SUCCESS;
     // Final COUT drain: the flush has made the kernel's writes coherent, so
     // the tail-end console output left in the rings is now safe to read.
-    return drain_cout();
+    return drain_cout_maybe();
 }
 
 vx_result_t Device::check_mmu_fault() {
@@ -907,7 +913,7 @@ vx_result_t Device::cp_submit_launch_qmd(uint64_t qmd_addr) {
     r = cp_submit_cache_flush();
     if (r != VX_SUCCESS) return r;
     if (tls_batch_owner == this) return VX_SUCCESS;
-    return drain_cout();
+    return drain_cout_maybe();
 }
 
 vx_result_t Device::cp_submit_draw(uint64_t desc_addr) {
@@ -932,7 +938,7 @@ vx_result_t Device::cp_submit_draw(uint64_t desc_addr) {
         return r;
     }
     if (tls_batch_owner == this) return VX_SUCCESS;
-    return drain_cout();
+    return drain_cout_maybe();
 }
 
 vx_result_t Device::cp_submit_cache_flush() {
@@ -1016,7 +1022,7 @@ vx_result_t Device::cp_submit_mem_write(uint64_t dev_dst, const void* host_src,
     RTT_SCOPE("memw.total");
     HostMem staging;
     vx_result_t r;
-    { RTT_SCOPE("memw.host_alloc"); r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging); }
+    { RTT_SCOPE("memw.host_alloc"); r = staging_acquire(std::min(size, CP_STAGING_CHUNK), &staging); }
     if (r != VX_SUCCESS) return r;
     auto src = static_cast<const uint8_t*>(host_src);
     for (uint64_t off = 0; off < size && r == VX_SUCCESS; off += CP_STAGING_CHUNK) {
@@ -1032,7 +1038,7 @@ vx_result_t Device::cp_submit_mem_write(uint64_t dev_dst, const void* host_src,
             r = cp_submit_mem_(CP_OPCODE_MEM_WRITE, dev_dst + off,
                                staging.cp_addr, n, physical);
     }
-    { RTT_SCOPE("memw.host_free"); host_free(staging.cp_addr); }
+    { RTT_SCOPE("memw.host_free"); staging_release(staging); }
     return r;
 }
 
@@ -1045,7 +1051,7 @@ vx_result_t Device::cp_submit_mem_read(void* host_dst, uint64_t dev_src,
     RTT_SCOPE("memr.total");
     HostMem staging;
     vx_result_t r;
-    { RTT_SCOPE("memr.host_alloc"); r = host_alloc(std::min(size, CP_STAGING_CHUNK), &staging); }
+    { RTT_SCOPE("memr.host_alloc"); r = staging_acquire(std::min(size, CP_STAGING_CHUNK), &staging); }
     if (r != VX_SUCCESS) return r;
     auto dst = static_cast<uint8_t*>(host_dst);
     for (uint64_t off = 0; off < size && r == VX_SUCCESS; off += CP_STAGING_CHUNK) {
@@ -1059,7 +1065,7 @@ vx_result_t Device::cp_submit_mem_read(void* host_dst, uint64_t dev_src,
         if (r == VX_SUCCESS) { RTT_SCOPE("memr.host_pull"); r = platform()->host_mem_pull(staging.cp_addr); }
         if (r == VX_SUCCESS) { RTT_SCOPE("memr.memcpy"); std::memcpy(dst + off, staging.host_ptr, n); }
     }
-    { RTT_SCOPE("memr.host_free"); host_free(staging.cp_addr); }
+    { RTT_SCOPE("memr.host_free"); staging_release(staging); }
     return r;
 }
 
@@ -1261,6 +1267,46 @@ vx_result_t Device::dev_read(void* dst, uint64_t dev_addr, uint64_t size) {
 
 vx_result_t Device::dev_copy(uint64_t dst, uint64_t src, uint64_t size) {
     return cp_submit_mem_copy(dst, src, size);
+}
+
+// ---- sw/rt-lean: recycled CP staging buffers and deferred COUT drains ----
+static bool stage_pool_on() {
+    static const bool v = [] { const char* e = getenv("VX_RT_STAGE_POOL"); return !(e && *e && atoi(e) == 0); }();
+    return v;
+}
+static constexpr uint64_t STAGE_POOL_MAX_BYTES = uint64_t(8) << 20;   // larger staging (bulk uploads) is not kept
+static constexpr size_t   STAGE_POOL_MAX_BUFS  = 16;
+
+vx_result_t Device::staging_acquire(uint64_t size, HostMem* out) {
+    if (!stage_pool_on() || size > STAGE_POOL_MAX_BYTES) return host_alloc(size, out);
+    {
+        std::lock_guard<std::mutex> g(staging_mu_);
+        size_t best = staging_free_.size();
+        for (size_t i = 0; i < staging_free_.size(); ++i)
+            if (staging_free_[i].size >= size && (best == staging_free_.size() || staging_free_[i].size < staging_free_[best].size)) best = i;
+        if (best < staging_free_.size()) {
+            *out = staging_free_[best];
+            staging_free_.erase(staging_free_.begin() + best);
+            return VX_SUCCESS;
+        }
+    }
+    uint64_t sz = 64 << 10;   // power-of-two size classes from 64 KB, so one buffer serves many transfer sizes
+    while (sz < size) sz <<= 1;
+    return host_alloc(sz, out);
+}
+
+void Device::staging_release(const HostMem& hm) {
+    if (stage_pool_on() && hm.size <= STAGE_POOL_MAX_BYTES) {
+        std::lock_guard<std::mutex> g(staging_mu_);
+        if (staging_free_.size() < STAGE_POOL_MAX_BUFS) { staging_free_.push_back(hm); return; }
+    }
+    host_free(hm.cp_addr);
+}
+
+vx_result_t Device::drain_cout_maybe() {
+    static const uint64_t every = [] { const char* e = getenv("VX_COUT_DRAIN_EVERY"); const long v = e && *e ? atol(e) : 16; return (uint64_t)(v < 1 ? 1 : v); }();
+    if (++cout_drain_count_ % every != 0) return VX_SUCCESS;
+    return drain_cout();
 }
 
 vx_result_t Device::drain_cout() {
